@@ -44,6 +44,11 @@ a diff is needed. */
 
 package isabelle.ic2
 
+/* Isabelle2026 compiles with -Yexplicit-nulls, under which Java interop yields
+   `T | Null`; restore the pre-2026 typing, as Isabelle itself does in
+   Pure/General/{http,mail,graphics_file}.scala. */
+import scala.language.unsafeNulls
+
 import isabelle._
 
 
@@ -105,19 +110,19 @@ object Check_Engine {
     try {
       val dependencies = {
         val import_names = targets.map(_ -> Position.none)
-        resources.dependencies(import_names).check_errors
+        resources.dependencies(session.conditions, import_names).check_errors
       }
       // Only local, not-yet-built theories: dependencies already drops heap
       // theories, but filter defensively so the closure never names a loaded one.
       val closure = dependencies.theories.filterNot(resources.loaded_theory)
       val files = dependencies.loaded_files
 
-      val headers: Map[Document.Node.Name, Document.Node.Header] =
-        dependencies.entries.map(e => e.name -> e.header).toMap
+      val headers: Map[Document.Node.Name, Resources.Thy] =
+        dependencies.entries.map(e => e.name -> e).toMap
 
       val theory_edits: List[Document.Edit_Text] =
         closure.flatMap { name =>
-          val header = headers.getOrElse(name, Document.Node.no_header)
+          val thy = headers.getOrElse(name, Resources.Thy.empty)
           val fs_text = Symbol.output(unicode_symbols, File.read(name.path))
           val model_text = SessionTools.nodeText(session, name)
           val text_edits =
@@ -125,7 +130,7 @@ object Check_Engine {
             else minimalReplace(model_text, fs_text)
           if (text_edits.isEmpty) Nil
           else List(
-            name -> Document.Node.Deps(header),
+            name -> Document.Node.Thy(thy),
             name -> Document.Node.Edits(text_edits),
             name -> notRequired)
         }

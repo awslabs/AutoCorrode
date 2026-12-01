@@ -61,9 +61,9 @@ object SuggestAction {
             case None =>
               GUI_Thread.later {
                 GUI.warning_dialog(
-                  view,
-                  "Isabelle Assistant",
-                  AssistantConstants.UIText.NO_GOAL_AT_CURSOR
+                  title = "Isabelle Assistant",
+                  message = Seq(AssistantConstants.UIText.NO_GOAL_AT_CURSOR),
+                  parent = Some(view)
                 )
               }
             case Some(goal) =>
@@ -116,14 +116,22 @@ object SuggestAction {
                 .recover { case ex =>
                   GUI_Thread.later {
                     AssistantDockable.setStatus("Error: " + ex.getMessage)
-                    GUI.error_dialog(view, "Suggest Error", ex.getMessage)
+                    GUI.error_dialog(
+                      title = "Suggest Error",
+                      message = Seq(ex.getMessage),
+                      parent = Some(view)
+                    )
                   }
                 }
           }
         }
         .recover { case ex =>
           GUI_Thread.later {
-            GUI.error_dialog(view, "Suggest Error", ex.getMessage)
+            GUI.error_dialog(
+              title = "Suggest Error",
+              message = Seq(ex.getMessage),
+              parent = Some(view)
+            )
           }
         }
     }

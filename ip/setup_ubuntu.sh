@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Setup Isabelle 2025-2 on a remote Ubuntu host (aarch64 or x86_64).
+# Setup Isabelle2026 on a remote Ubuntu host (aarch64 or x86_64).
 # Usage: setup_ubuntu.sh user@host [install_dir] [64|32] [skip_build]
 set -euo pipefail
 
 REMOTE="${1:?Usage: $0 user@host [install_dir] [64|32] [skip_build]}"
-INSTALL_DIR="${2:-$HOME/Isabelle2025-2}"
+INSTALL_DIR="${2:-$HOME/Isabelle2026}"
 BITS="${3:-64}"
 SKIP_BUILD="${4:-}"
 
@@ -12,12 +12,12 @@ SKIP_BUILD="${4:-}"
 REMOTE_ARCH=$(ssh "$REMOTE" uname -m)
 case "$REMOTE_ARCH" in
   aarch64)
-    URL="https://isabelle.in.tum.de/dist/Isabelle2025-2_linux_arm.tar.gz"
-    TARBALL="Isabelle2025-2_linux_arm.tar.gz"
+    URL="https://isabelle.in.tum.de/dist/Isabelle2026_linux_arm.tar.gz"
+    TARBALL="Isabelle2026_linux_arm.tar.gz"
     ;;
   x86_64)
-    URL="https://isabelle.in.tum.de/dist/Isabelle2025-2_linux.tar.gz"
-    TARBALL="Isabelle2025-2_linux.tar.gz"
+    URL="https://isabelle.in.tum.de/dist/Isabelle2026_linux.tar.gz"
+    TARBALL="Isabelle2026_linux.tar.gz"
     ;;
   *)
     echo "Unsupported architecture: $REMOTE_ARCH" >&2; exit 1
@@ -44,7 +44,7 @@ else
   echo "Unpacking ..."
   tar xzf "/tmp/$TARBALL" -C /tmp
   mkdir -p "$(dirname "$INSTALL_DIR")"
-  mv "/tmp/Isabelle2025-2" "$INSTALL_DIR"
+  mv "/tmp/Isabelle2026" "$INSTALL_DIR"
   # Disable SystemOnTPTP
   PREFS_DIR="$("$INSTALL_DIR"/bin/isabelle getenv -b ISABELLE_HOME_USER)/etc"
   mkdir -p "$PREFS_DIR"

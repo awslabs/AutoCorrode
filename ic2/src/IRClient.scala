@@ -6,6 +6,11 @@
 // package the rest of I/Q lives in.
 package isabelle
 
+/* Isabelle2026 compiles with -Yexplicit-nulls, under which Java interop yields
+   `T | Null`; restore the pre-2026 typing, as Isabelle itself does in
+   Pure/General/{http,mail,graphics_file}.scala. */
+import scala.language.unsafeNulls
+
 import java.io.{BufferedReader, InputStreamReader, OutputStreamWriter, PrintWriter}
 import java.net.Socket
 import scala.util.Using
@@ -354,11 +359,11 @@ final class IRLauncher(
 
       val resources = session.resources
       val node = resources.import_name(Sessions.DRAFT, irDir, "ir")
-      val header = resources.check_thy(node, Scan.char_reader(text))
+      val thy = resources.check_thy(node, Scan.char_reader(text))
       // Perspective.required = true so the prover processes the node even though
       // nothing is "visible"; awaitConsolidated then blocks until it settles.
       val edits: List[Document.Edit_Text] = List(
-        node -> Document.Node.Deps(header),
+        node -> Document.Node.Thy(thy),
         node -> Document.Node.Edits(Text.Edit.inserts(0, text)),
         node -> Document.Node.Perspective(true, Text.Perspective.empty, Document.Node.Overlays.empty)
       )

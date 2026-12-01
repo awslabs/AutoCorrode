@@ -159,9 +159,16 @@ _ASCII_TO_UNICODE = {}  # populated by _load_symbols below
 
 def _load_mcp_symbols():
     """Load symbol table for MCP server."""
-    import os, subprocess
-    isabelle = os.environ.get("ISABELLE",
-        os.path.expanduser("~/Isabelle2025-2-experimental.app/bin/isabelle"))
+    import os, shutil, subprocess
+    # Same resolution order as repl_srv.isabelle_candidates, in compact form: never name a
+    # version -- Isabelle exports ISABELLE_TOOL / ISABELLE_HOME inside any Isabelle context.
+    isabelle_home = os.environ.get("ISABELLE_HOME")
+    isabelle = (os.environ.get("ISABELLE")
+        or os.environ.get("ISABELLE_TOOL")
+        or (os.path.join(isabelle_home, "bin", "isabelle") if isabelle_home else None)
+        or shutil.which("isabelle"))
+    if not isabelle:
+        return
     try:
         isabelle_home = subprocess.check_output(
             [isabelle, "getenv", "-b", "ISABELLE_HOME"],

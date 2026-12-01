@@ -67,6 +67,8 @@ import os
 import re
 import select
 import shlex
+import shutil
+import glob
 import signal
 import hmac
 import secrets
@@ -576,7 +578,7 @@ class BashServer:
 
     def __init__(self, isabelle, quiet=False):
         cmd = [isabelle, "scala", "-e",
-               '{ val server = isabelle.Bash.Server.start(debugging = false); '
+               '{ val server = isabelle.Bash.Server.start(isabelle.Logger.none, debugging = false); '
                'println("BASH_SERVER_ADDRESS=" + server.address); '
                'println("BASH_SERVER_PASSWORD=" + server.password); '
                'Thread.sleep(Long.MaxValue) }']
@@ -691,8 +693,9 @@ class PolyMLProcess:
         isabelle_remote = os.environ.get("ISABELLE_REMOTE", "")
         if isabelle_remote:
             cmd += shlex.split(isabelle_remote)
-        # Load order: tcp_handler, ir, ml_repl (ml_repl wires them together)
-        cmd += ["-f", os.path.join(ml_dir, "tcp_handler.ML"),
+        # Load order: thy_load, tcp_handler, ir, ml_repl (ml_repl wires them together)
+        cmd += ["-f", os.path.join(ml_dir, "thy_load.ML"),
+                "-f", os.path.join(ml_dir, "tcp_handler.ML"),
                 "-f", os.path.join(ml_dir, "ir.ML"),
                 "-f", os.path.join(ml_dir, "ml_repl.ML"),
                 "-e", f"case ML_Repl.start {port} of SOME (_, t) => Isabelle_Thread.join t | NONE => ();"]
@@ -2273,47 +2276,64 @@ def attach_mode(sock_path):
     print(f"{DIM}Detached.{RST}")
 
 
-def find_isabelle_installation(isabelle_arg):
-    """Find Isabelle installation path.
+def isabelle_candidates(isabelle_arg=None):
+    """Candidate paths to the isabelle executable, most authoritative first.
 
-    If isabelle_arg is set, try it (handling both directory and binary paths).
-    Otherwise, try platform-specific default locations.
-    Returns the path to the isabelle executable on success.
-    Raises RuntimeError if no installation is found.
+    No Isabelle version is named anywhere: Isabelle itself tells us which one to use.
+
+      1. an explicit --isabelle argument (directory or binary);
+      2. $ISABELLE_TOOL, then $ISABELLE_HOME/bin/isabelle.  Isabelle exports both inside any
+         Isabelle context, so when this script is launched from a running Isabelle -- by I/Q
+         from jEdit, from an ML_process child, or under `isabelle env` -- these name exactly
+         the installation that is already running.  That is the answer we want, and no
+         hardcoded candidate list can produce it;
+      3. `isabelle` on $PATH, i.e. the user's deliberate default;
+      4. last resort, installed Isabelles newest first.  String ordering puts a release ahead
+         of its own release candidates ('Isabelle2026.app' > 'Isabelle2026-RC1.app').
+
+    Returns a list of (path, source) pairs; `source` is for reporting which one was chosen,
+    because silently picking the wrong Isabelle produces ML errors that look like I/R bugs.
     """
-    candidates = []
-
     if isabelle_arg:
         expanded = os.path.expanduser(isabelle_arg)
-        # If it's a directory, try common binary locations
         if os.path.isdir(expanded):
-            candidates.extend([
-                os.path.join(expanded, "bin", "isabelle"),
-                os.path.join(expanded, "isabelle"),
-            ])
-        else:
-            candidates.append(expanded)
-    else:
-        if sys.platform == "darwin":
-            # macOS: try /Applications and user directory
-            candidates.extend([
-                "/Applications/Isabelle2025-2.app/bin/isabelle",
-                os.path.expanduser("~/Isabelle2025-2.app/bin/isabelle"),
-            ])
-        else:
-            # Linux: try home directory
-            candidates.extend([
-                os.path.expanduser("~/Isabelle2025-2/bin/isabelle"),
-            ])
+            return [(os.path.join(expanded, "bin", "isabelle"), "--isabelle"),
+                    (os.path.join(expanded, "isabelle"), "--isabelle")]
+        return [(expanded, "--isabelle")]
 
-    for candidate in candidates:
+    candidates = []
+    tool = os.environ.get("ISABELLE_TOOL")
+    if tool:
+        candidates.append((tool, "$ISABELLE_TOOL"))
+    home = os.environ.get("ISABELLE_HOME")
+    if home:
+        candidates.append((os.path.join(home, "bin", "isabelle"), "$ISABELLE_HOME"))
+    on_path = shutil.which("isabelle")
+    if on_path:
+        candidates.append((on_path, "$PATH"))
+
+    patterns = ["/Applications/Isabelle*.app/bin/isabelle",
+                os.path.expanduser("~/Isabelle*.app/bin/isabelle"),
+                os.path.expanduser("~/Isabelle*/bin/isabelle")]
+    installed = []
+    for pattern in patterns:
+        installed.extend(glob.glob(pattern))
+    candidates.extend((p, "installed") for p in sorted(set(installed), reverse=True))
+    return candidates
+
+
+def find_isabelle_installation(isabelle_arg=None, report=None):
+    """Find the isabelle executable (see isabelle_candidates for the search order)."""
+    candidates = isabelle_candidates(isabelle_arg)
+    for candidate, source in candidates:
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            if report:
+                report(f"Isabelle: {candidate}  (from {source})")
             return candidate
-
     raise RuntimeError(
-        f"Isabelle installation not found. Tried: {', '.join(candidates)}"
+        "Isabelle installation not found. Tried: "
+        + ", ".join(f"{c} (from {src})" for c, src in candidates)
     )
-
 
 def main():
     # NB: `repl.py cli ...` never reaches here — it is dispatched to repl_cli at

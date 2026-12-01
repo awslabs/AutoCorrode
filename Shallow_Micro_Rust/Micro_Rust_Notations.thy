@@ -591,7 +591,7 @@ fun shadow_check ctxt kind name T pos have_backend =
       else
         let
           \<comment>\<open>Render the constant via \<^ML>\<open>Syntax.pretty_term\<close> so name-space markup
-            (\<^verbatim>\<open>Name_Space.markup\<close> + \<^verbatim>\<open>Markup.const\<close>) is attached and ctrl-click
+            (\<^verbatim>\<open>Name_Space.markups\<close> + \<^verbatim>\<open>Markup.const\<close>) is attached and ctrl-click
             jumps to the defining \<^verbatim>\<open>definition\<close>/\<^verbatim>\<open>fun\<close>/\<^verbatim>\<open>primrec\<close> command.\<close>
           val pretty_const = Syntax.pretty_term ctxt (Const (full_name, const_T))
           val msg = Pretty.string_of (Pretty.chunks
@@ -729,8 +729,8 @@ fun emit_use_markup_at_pos ctxt kind name pos =
           val const_markup =
             (case head_const hol_term of
                SOME c =>
-                 [Name_Space.markup (Consts.space_of (Proof_Context.consts_of ctxt)) c,
-                  Markup.keyword3]
+                 Name_Space.markups (Consts.space_of (Proof_Context.consts_of ctxt)) c @
+                 [Markup.keyword3]
              | NONE => [])
         in
           app (Context_Position.report ctxt pos) (notation_markup @ const_markup)
