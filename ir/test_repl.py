@@ -9,6 +9,8 @@ import argparse
 import os
 import random
 import signal
+import shutil
+import glob
 import socket
 import subprocess
 import sys
@@ -20,35 +22,63 @@ SENTINEL = "<<DONE>>"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def find_isabelle(isabelle_arg=None):
-    """Find Isabelle installation (same logic as repl.py)."""
-    candidates = []
+def isabelle_candidates(isabelle_arg=None):
+    """Candidate paths to the isabelle executable, most authoritative first.
+
+    No Isabelle version is named anywhere: Isabelle itself tells us which one to use.
+
+      1. an explicit --isabelle argument (directory or binary);
+      2. $ISABELLE_TOOL, then $ISABELLE_HOME/bin/isabelle.  Isabelle exports both inside any
+         Isabelle context, so when this script is launched from a running Isabelle -- by I/Q
+         from jEdit, from an ML_process child, or under `isabelle env` -- these name exactly
+         the installation that is already running.  That is the answer we want, and no
+         hardcoded candidate list can produce it;
+      3. `isabelle` on $PATH, i.e. the user's deliberate default;
+      4. last resort, installed Isabelles newest first.  String ordering puts a release ahead
+         of its own release candidates ('Isabelle2026.app' > 'Isabelle2026-RC1.app').
+
+    Returns a list of (path, source) pairs; `source` is for reporting which one was chosen,
+    because silently picking the wrong Isabelle produces ML errors that look like I/R bugs.
+    """
     if isabelle_arg:
         expanded = os.path.expanduser(isabelle_arg)
         if os.path.isdir(expanded):
-            candidates.extend([
-                os.path.join(expanded, "bin", "isabelle"),
-                os.path.join(expanded, "isabelle"),
-            ])
-        else:
-            candidates.append(expanded)
-    else:
-        if sys.platform == "darwin":
-            candidates.extend([
-                "/Applications/Isabelle2025-2.app/bin/isabelle",
-                os.path.expanduser("~/Isabelle2025-2.app/bin/isabelle"),
-                os.path.expanduser("~/Isabelle2025-2-experimental.app/bin/isabelle"),
-            ])
-        else:
-            candidates.extend([
-                os.path.expanduser("~/Isabelle2025-2/bin/isabelle"),
-            ])
-    for c in candidates:
-        if os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
+            return [(os.path.join(expanded, "bin", "isabelle"), "--isabelle"),
+                    (os.path.join(expanded, "isabelle"), "--isabelle")]
+        return [(expanded, "--isabelle")]
+
+    candidates = []
+    tool = os.environ.get("ISABELLE_TOOL")
+    if tool:
+        candidates.append((tool, "$ISABELLE_TOOL"))
+    home = os.environ.get("ISABELLE_HOME")
+    if home:
+        candidates.append((os.path.join(home, "bin", "isabelle"), "$ISABELLE_HOME"))
+    on_path = shutil.which("isabelle")
+    if on_path:
+        candidates.append((on_path, "$PATH"))
+
+    patterns = ["/Applications/Isabelle*.app/bin/isabelle",
+                os.path.expanduser("~/Isabelle*.app/bin/isabelle"),
+                os.path.expanduser("~/Isabelle*/bin/isabelle")]
+    installed = []
+    for pattern in patterns:
+        installed.extend(glob.glob(pattern))
+    candidates.extend((p, "installed") for p in sorted(set(installed), reverse=True))
+    return candidates
+
+
+def find_isabelle(isabelle_arg=None):
+    """Find the isabelle executable (see isabelle_candidates for the search order)."""
+    candidates = isabelle_candidates(isabelle_arg)
+    for candidate, source in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            print(f"{_DIM}Isabelle: {candidate} (from {source}){_RESET}", flush=True)
+            return candidate
     raise RuntimeError(
-        f"Isabelle not found. Tried: {', '.join(candidates)}\n"
-        f"Use --isabelle to specify the path.")
+        "Isabelle installation not found. Tried: "
+        + ", ".join(f"{c} (from {src})" for c, src in candidates)
+    )
 
 # ANSI
 _RED = "\033[31m"
@@ -1130,7 +1160,7 @@ def main():
                         barrier_up.set()  # ok if racy — first thread's fine
                         send_recv(
                             s,
-                            f'OS.Process.sleep (Time.fromMilliseconds '
+                            f'Time.sleep (Time.fromMilliseconds '
                             f'{busy_duration_ms});',
                             timeout=busy_duration_ms / 1000.0 + 5.0)
                     finally:
