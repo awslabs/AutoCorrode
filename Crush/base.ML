@@ -370,7 +370,10 @@ struct
     ALLGOALS oo check_bad_schematic_equality_tac'
 
   fun is_unifiable_pair ctx t0 t1 =
-    let val matches = Unify.unifiers (Context.Proof ctx, Envir.empty 0, [(t0,t1)]) in
+    let
+      val maxidx = fold (Integer.max o Term.maxidx_of_term) [t0, t1] (~1)
+      val matches = Unify.unifiers (Context.Proof ctx, Envir.empty maxidx, [(t0, t1)])
+    in
       Seq.pull matches |> Option.isSome
     end
 
