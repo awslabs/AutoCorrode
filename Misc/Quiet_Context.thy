@@ -35,14 +35,23 @@ The anonymous form \<^theory_text>\<open>context fixes \<dots> begin\<close> is 
 nothing already, so there is nothing to skip.\<close>
 
 ML\<open>
+\<comment>\<open>\<^ML>\<open>Toplevel.begin_nested_target\<close> is used rather than
+  \<^ML>\<open>Toplevel.generic_theory\<close> because the toplevel \<^verbatim>\<open>Theory\<close> node carries a
+  target nesting level, and \<^theory_text>\<open>end\<close> decrements it. A command that installs a
+  \<^ML>\<open>Context.Proof\<close> without raising that level leaves \<^theory_text>\<open>end\<close> with nothing to
+  close, which fails as "Bad context for command end". \<^ML>\<open>Toplevel.begin_nested_target\<close>
+  raises the level and, unlike \<^ML>\<open>Toplevel.begin_main_target\<close>, prints nothing, which is the
+  whole point of this command. The block is still closed by \<^verbatim>\<open>Toplevel.end_main_target\<close>
+  (private, hence not an \<^verbatim>\<open>ML\<close> antiquotation here), since the target is a named
+  one.\<close>
 val _ =
   Outer_Syntax.command \<^command_keyword>\<open>quiet_context\<close>
     "begin named local theory context without printing the target"
     ((Parse.name_position -- Scan.optional Parse_Spec.opening []) --| Parse.begin
       >> (fn (name, incls) =>
-        Toplevel.generic_theory
+        Toplevel.begin_nested_target
           (fn Context.Theory thy =>
-                Context.Proof (Target_Context.context_begin_named_cmd incls name thy)
+                Target_Context.context_begin_named_cmd incls name thy
             | Context.Proof _ => error "quiet_context: not at theory level")));
 \<close>
 

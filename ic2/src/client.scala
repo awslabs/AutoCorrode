@@ -17,6 +17,11 @@ stream progress into a transcript.
 
 package isabelle.ic2
 
+/* Isabelle2026 compiles with -Yexplicit-nulls, under which Java interop yields
+   `T | Null`; restore the pre-2026 typing, as Isabelle itself does in
+   Pure/General/{http,mail,graphics_file}.scala. */
+import scala.language.unsafeNulls
+
 import isabelle._
 
 import java.io.{IOException, PrintStream}
@@ -1377,7 +1382,7 @@ Usage: isabelle ic2 server attach [OPTIONS]
       val chunk = new Array[Byte](8192)
       var running = true
       // Detach cleanly on Ctrl-C (the server is unaffected — this only follows).
-      val hook = new Thread(() => { running = false }, "ic2-attach-detach")
+      val hook = new Thread((() => { running = false }): Runnable, "ic2-attach-detach")
       Runtime.getRuntime.addShutdownHook(hook)
 
       var missing_socket_ticks = 0
