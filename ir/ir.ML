@@ -792,7 +792,7 @@ fun load_theory name =
   if is_interactive_session () then
     error "load_theory is not available in interactive PIDE sessions. \
           \Open theories in Isabelle/jEdit and use init_from_document instead."
-  else if Thy_Load.defined_theory name then
+  else if Build.defined_theory name then
     out ("Loaded theory " ^ quote name ^ " (already present)")
   else
     (Thy_Load.use_theories [name]; out ("Loaded theory " ^ quote name));

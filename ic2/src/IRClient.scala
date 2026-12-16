@@ -342,24 +342,25 @@ final class IRLauncher(
       else Right(Using.resource(scala.io.Source.fromFile(f, "UTF-8"))(_.mkString))
     }
     for {
+      thyLoadML <- read("thy_load.ML")
       irML <- read("ir.ML")
       tcpML <- read("tcp_handler.ML")
       mlReplML <- read("ml_repl.ML")
     } yield {
-      // Inline the three ML files as ML<...> blocks (cartouche-delimited), in
+      // Inline the ML files as ML<...> blocks (cartouche-delimited), in
       // dependency order, bracketed by ML_write_global so the structures and
       // protocol commands become Poly/ML globals (as ir.thy does).
       def ml(src: String): String = "ML‹" + src + "›"
       val text =
         "theory ir\n  imports Main\nbegin\n" +
         "declare [[ML_write_global = true]]\n" +
-        ml(irML) + "\n" + ml(tcpML) + "\n" + ml(mlReplML) + "\n" +
+        ml(thyLoadML) + "\n" + ml(irML) + "\n" + ml(tcpML) + "\n" + ml(mlReplML) + "\n" +
         "declare [[ML_write_global = false]]\n" +
         "end\n"
 
       val resources = session.resources
       val node = resources.import_name(Sessions.DRAFT, irDir, "ir")
-      val thy = resources.check_thy(node, Scan.char_reader(text))
+      val thy = resources.check_thy(node, Scan.char_reader(text)).eval_conditions(session.conditions)
       // Perspective.required = true so the prover processes the node even though
       // nothing is "visible"; awaitConsolidated then blocks until it settles.
       val edits: List[Document.Edit_Text] = List(

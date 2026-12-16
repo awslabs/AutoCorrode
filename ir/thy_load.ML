@@ -18,8 +18,7 @@
    Provenance:
      - check_thy  ported from Isabelle2025-2 Pure/Build/resources.ML (removed in Isabelle2026)
      - require    ported from Isabelle2025-2 Pure/Thy/thy_info.ML (require_thys/require_thy),
-                  with the task graph replaced by a plain depth-first load: I/R loads one theory
-                  on demand, so parallel scheduling and staleness re-checking are dead weight
+                  with depth-first traversal and a graph of dependencies loaded at runtime
      - eval_thy   ported from Isabelle2026 Pure/Build/build.ML, which is already written against
                   the new parse_spans / begin_theory / Toplevel.init interfaces
 *)
@@ -38,26 +37,32 @@ struct
 
 (** theories loaded at runtime, keyed by fully qualified name **)
 
-val loaded =
-  Synchronized.var "Thy_Load.loaded"
-    (Symtab.empty: (theory * Document_Output.segment list) Symtab.table);
+type entry =
+ {thy: theory, segments: Document_Output.segment list, file: Path.T, source: string};
 
-fun lookup name = Symtab.lookup (Synchronized.value loaded) name;
+val loaded = Synchronized.var "Thy_Load.loaded" (String_Graph.empty: entry String_Graph.T);
+
+fun lookup name = try (String_Graph.get_node (Synchronized.value loaded)) name;
 
 fun defined_theory name = is_some (lookup name) orelse Build.defined_theory name;
 
 fun get_theory name =
   (case lookup name of
-    SOME (thy, _) => thy
+    SOME entry => #thy entry
   | NONE => Build.get_theory name);
 
 fun get_theory_segments name =
   (case lookup name of
-    SOME (_, segments) => segments
+    SOME entry => #segments entry
   | NONE => Build.get_theory_segments name);
 
 fun all_theories () =
-  sort_distinct string_ord (Symtab.keys (Synchronized.value loaded) @ Build.all_theories ());
+  sort_distinct string_ord (String_Graph.keys (Synchronized.value loaded) @ Build.all_theories ());
+
+fun invalidate name = Synchronized.change loaded (fn graph =>
+  if String_Graph.defined graph name then
+    fold String_Graph.del_node (String_Graph.all_succs graph [name]) graph
+  else graph);
 
 
 (** read a theory file and its header **)
@@ -129,47 +134,64 @@ fun eval_thy thy_spec text_pos text parents =
 
 fun show_path names = space_implode " via " (map quote names);
 
-fun require initiators qualifier dir name =
+fun require checked initiators qualifier dir name =
   let
     val {master_dir, theory_name, ...} = Resources.import_name qualifier dir name;
-  in
-    if defined_theory theory_name then theory_name
-    else if member (op =) initiators theory_name then
-      error ("Cyclic dependency of " ^ show_path (rev (theory_name :: initiators)))
-    else
-      let
-        val {master_file, text, pos, imports, keywords, options} =
-          check_thy master_dir theory_name
-            handle ERROR msg =>
-              cat_error msg ("The error(s) above occurred for theory " ^ quote theory_name ^
-                (if null initiators then "" else "\n(required by " ^ show_path (rev initiators) ^ ")"));
 
+    fun load () =
+      let
+        val {master_file, text, pos, imports, keywords, options} = check_thy master_dir theory_name;
         val qualifier' = Resources.theory_qualifier theory_name;
         val dir' = Path.dir master_file;
         val parent_names =
-          map (fn (s, _) => require (theory_name :: initiators) qualifier' dir' s) imports;
-        val parents = map get_theory parent_names;
+          map (fn (s, _) => require checked (theory_name :: initiators) qualifier' dir' s) imports;
 
-        val node =
-         {node = File.symbolic_path master_file, master_dir = Path.dir master_file,
-          theory = theory_name};
-        val import_nodes =
-          map2 (fn parent_name => fn (_, import_pos) =>
-                 ({node = "", master_dir = Path.current, theory = parent_name}, import_pos))
-            parent_names imports;
-        val thy_spec =
-         {name = node, pos = pos, imports = import_nodes, options = options,
-          keywords = keywords, condition_bad = (false, ""), errors = [], initiators = []};
+        fun rebuild () =
+          let
+            val _ = invalidate theory_name;
+            val _ = writeln ("Loading theory " ^ quote theory_name);
+            val node = {node = File.symbolic_path master_file, master_dir = dir', theory = theory_name};
+            val import_nodes =
+              map2 (fn parent_name => fn (_, import_pos) =>
+                ({node = "", master_dir = Path.current, theory = parent_name}, import_pos))
+                parent_names imports;
+            val thy_spec =
+             {name = node, pos = pos, imports = import_nodes, options = options,
+              keywords = keywords, condition_bad = (false, ""), errors = [], initiators = []};
+            val text_pos = Position.file (#node node);
+            val parents = map get_theory parent_names;
+            val (thy, segments) =
+              Options.strict_thread_update (Options.update_no_pos options)
+                (fn () => eval_thy thy_spec text_pos text parents) ();
+            val _ = Thm.consolidate_theory thy;
+            val entry = {thy = thy, segments = segments, file = master_file, source = text};
+          in
+            Synchronized.change loaded (fn graph =>
+              String_Graph.new_node (theory_name, entry) graph
+              |> fold (fn parent => String_Graph.add_edge (parent, theory_name))
+                  (filter (String_Graph.defined graph) parent_names))
+          end;
 
-        val text_pos = Position.file (File.symbolic_path master_file);
-        val (thy, segments) =
-          Options.strict_thread_update (Options.update_no_pos options)
-            (fn () => eval_thy thy_spec text_pos text parents) ();
-        val _ = Synchronized.change loaded (Symtab.update (theory_name, (thy, segments)));
-      in theory_name end
+        (* A rebuilt parent has already invalidated this theory and its descendants. *)
+        val _ =
+          (case lookup theory_name of
+            SOME {file, source, ...} =>
+              if file = master_file andalso source = text then () else rebuild ()
+          | NONE => rebuild ());
+        val _ = Unsynchronized.change checked (Symset.insert theory_name);
+      in theory_name end;
+  in
+    if Build.defined_theory theory_name orelse Symset.member (! checked) theory_name then theory_name
+    else if member (op =) initiators theory_name then
+      error ("Cyclic dependency of " ^ show_path (rev (theory_name :: initiators)))
+    else load () handle ERROR msg =>
+      (invalidate theory_name;
+       cat_error msg ("While loading theory " ^ quote theory_name))
   end;
 
-fun use_theories names =
-  map (require [] Resources.default_qualifier Path.current) names;
+val load_lock = Thread.Mutex.mutex ();
+
+fun use_theories names = Multithreading.synchronized "Thy_Load.use_theories" load_lock (fn () =>
+  map (require (Unsynchronized.ref Symset.empty) [] Resources.default_qualifier Path.current) names);
 
 end;
