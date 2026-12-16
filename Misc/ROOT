@@ -22,6 +22,7 @@ session Misc = HOL +
     Undefined
     Vector
     Word_Cast_Simplifier
+    Word_Reason
   theories [document=false]
     Misc
   document_files
