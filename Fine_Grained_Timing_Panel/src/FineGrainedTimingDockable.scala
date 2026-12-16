@@ -33,7 +33,7 @@ import isabelle.{
   Synchronized,
   Text
 }
-import isabelle.jedit.PIDE
+import isabelle.jedit.{JEdit_Editor, PIDE}
 
 import org.gjt.sp.jedit.jEdit
 import org.gjt.sp.jedit.View
@@ -123,6 +123,8 @@ extends JPanel(new BorderLayout) with DefaultFocusComponent {
       version: Document_ID.Version
   )
 
+  private val editorContext = JEdit_Editor.Context(view)
+
   private sealed trait NavigationTarget {
     def follow(snapshot: Document.Snapshot): Unit
   }
@@ -137,18 +139,18 @@ extends JPanel(new BorderLayout) with DefaultFocusComponent {
       extends NavigationTarget {
     override def follow(snapshot: Document.Snapshot): Unit = {
       val _ = snapshot
-      PIDE.editor.goto_file(view, name.node, line = 0, focus = true)
+      JEdit_Editor.goto_file(editorContext, name.node, line = 0, focus = true)
     }
   }
 
   private final case class CommandNavigation(command: Command)
       extends NavigationTarget {
     override def follow(snapshot: Document.Snapshot): Unit =
-      PIDE.editor.hyperlink_command(
+      JEdit_Editor.hyperlink_command(
         snapshot,
         command.id,
         focus = true
-      ).foreach(_.follow(view))
+      ).foreach(_.follow(editorContext))
   }
 
   private sealed trait TimingRow {
@@ -334,10 +336,10 @@ extends JPanel(new BorderLayout) with DefaultFocusComponent {
         displayOptions
       )
     } else {
-      PIDE.editor.current_node_snapshot(view) match {
+      JEdit_Editor.current_node_snapshot(editorContext) match {
         case Some(snapshot) if !snapshot.is_outdated =>
           val currentCommandId =
-            PIDE.editor.current_command(view, snapshot).map(_.id)
+            JEdit_Editor.current_command(editorContext, snapshot).map(_.id)
           startLocalRefresh(
             snapshot,
             currentCommandId,
@@ -1009,7 +1011,7 @@ extends JPanel(new BorderLayout) with DefaultFocusComponent {
   private def proofStartCommand(
       commands: Vector[FineGrainedTimingHierarchy.CommandData[CommandTiming]]
   ): Command =
-    commands.iterator.flatMap(_.command.value.proofStart).nextOption
+    commands.iterator.flatMap(_.command.value.proofStart).nextOption()
       .getOrElse(firstCommand(commands))
 
   private def invocationVisible(
