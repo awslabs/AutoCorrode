@@ -1,5 +1,8 @@
 # Composite action to setup Isabelle
-# NOTE: Needs to be run under the makarius/isabelle:Isabelle2026 container
+# NOTE: Needs to be run under the makarius/isabelle:Isabelle2026 container.
+# Workflows pull it as mirror.gcr.io/makarius/isabelle:Isabelle2026, Google's
+# cache of Docker Hub: anonymous Docker Hub pulls from shared GitHub runner IPs
+# get 429 Too Many Requests from auth.docker.io.
 name: Setup Isabelle
 description: 'Setup Isabelle: checkout the AFP, set environment variables, cache heap images'
 runs:
