@@ -6,6 +6,11 @@
 // package the rest of I/Q lives in.
 package isabelle
 
+/* Isabelle2026 compiles with -Yexplicit-nulls, under which Java interop yields
+   `T | Null`; restore the pre-2026 typing, as Isabelle itself does in
+   Pure/General/{http,mail,graphics_file}.scala. */
+import scala.language.unsafeNulls
+
 import java.io.{BufferedReader, InputStreamReader, OutputStreamWriter, PrintWriter}
 import java.net.Socket
 import scala.util.Using
@@ -337,28 +342,29 @@ final class IRLauncher(
       else Right(Using.resource(scala.io.Source.fromFile(f, "UTF-8"))(_.mkString))
     }
     for {
+      thyLoadML <- read("thy_load.ML")
       irML <- read("ir.ML")
       tcpML <- read("tcp_handler.ML")
       mlReplML <- read("ml_repl.ML")
     } yield {
-      // Inline the three ML files as ML<...> blocks (cartouche-delimited), in
+      // Inline the ML files as ML<...> blocks (cartouche-delimited), in
       // dependency order, bracketed by ML_write_global so the structures and
       // protocol commands become Poly/ML globals (as ir.thy does).
       def ml(src: String): String = "ML‹" + src + "›"
       val text =
         "theory ir\n  imports Main\nbegin\n" +
         "declare [[ML_write_global = true]]\n" +
-        ml(irML) + "\n" + ml(tcpML) + "\n" + ml(mlReplML) + "\n" +
+        ml(thyLoadML) + "\n" + ml(irML) + "\n" + ml(tcpML) + "\n" + ml(mlReplML) + "\n" +
         "declare [[ML_write_global = false]]\n" +
         "end\n"
 
       val resources = session.resources
       val node = resources.import_name(Sessions.DRAFT, irDir, "ir")
-      val header = resources.check_thy(node, Scan.char_reader(text))
+      val thy = resources.check_thy(node, Scan.char_reader(text)).eval_conditions(session.conditions)
       // Perspective.required = true so the prover processes the node even though
       // nothing is "visible"; awaitConsolidated then blocks until it settles.
       val edits: List[Document.Edit_Text] = List(
-        node -> Document.Node.Deps(header),
+        node -> Document.Node.Thy(thy),
         node -> Document.Node.Edits(Text.Edit.inserts(0, text)),
         node -> Document.Node.Perspective(true, Text.Perspective.empty, Document.Node.Overlays.empty)
       )

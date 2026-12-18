@@ -14,12 +14,12 @@ The purpose of I/Q is to enable MCP-capable AI agents such as [Amazon Q](https:/
 
 ### Prerequisites
 
-We recommend Isabelle2025-2. We have not tested I/Q with another version of Isabelle.
+We recommend Isabelle2026. We have not tested I/Q with another version of Isabelle.
 The build instructions below assume a Unix-like environment (e.g. Linux, macOS).
 
 ### Building the plugin
 
-You can build the plugin via `make` and `make install`. This compiles the Scala sources and installs the plugin JAR. By default, the JAR is copied to `~/.isabelle/Isabelle2025-2/jedit/jars/`, but you can inspect and configure various environment variables; see `make help`.
+You can build the plugin via `make` and `make install`. This compiles the Scala sources and installs the plugin JAR. By default, the JAR is copied to `~/.isabelle/Isabelle2026/jedit/jars/`, but you can inspect and configure various environment variables; see `make help`.
 
 ### Registering the plugin
 

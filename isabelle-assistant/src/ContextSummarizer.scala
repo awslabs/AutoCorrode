@@ -51,7 +51,10 @@ object ContextSummarizer {
    * 
    * @param modelId Model ID for the main conversation (used for context calculation)
    */
-  def performSummarization(modelId: String): Unit = {
+  // NOTE: modelId is accepted but not used — summarizeConversation picks its own
+  // model. Kept in the signature because the caller's intent is to summarize with
+  // a specific model; wire it through rather than dropping it if that is wanted.
+  def performSummarization(@scala.annotation.unused modelId: String): Unit = {
     ErrorHandler.logOperation("performSummarization") {
       val history = ChatAction.getHistory
       Output.writeln(s"[Assistant] Context summarization triggered - ${history.length} messages")

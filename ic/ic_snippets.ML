@@ -2,7 +2,7 @@
    These functions are callable from Isar ML commands stepped inside REPLs. *)
 
 fun ic_parse_spans (thy : theory) (text : string) =
-  let val trs = Outer_Syntax.parse_text thy (fn () => thy) Position.start text
+  let val trs = Outer_Syntax.parse_text thy (fn () => {skip_theory = false, theory = thy}) Position.start text
   in List.app (fn tr =>
     case Position.offset_of (Toplevel.pos_of tr) of
       SOME off => writeln (string_of_int off)
