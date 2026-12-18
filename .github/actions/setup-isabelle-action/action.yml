@@ -1,5 +1,8 @@
 # Composite action to setup Isabelle
-# NOTE: Needs to be run under the makarius/isabelle:Isabelle2025-2 container
+# NOTE: Needs to be run under the makarius/isabelle:Isabelle2026 container.
+# Workflows pull it as mirror.gcr.io/makarius/isabelle:Isabelle2026, Google's
+# cache of Docker Hub: anonymous Docker Hub pulls from shared GitHub runner IPs
+# get 429 Too Many Requests from auth.docker.io.
 name: Setup Isabelle
 description: 'Setup Isabelle: checkout the AFP, set environment variables, cache heap images'
 runs:
@@ -8,7 +11,7 @@ runs:
     - name: Checkout AFP
       uses: actions/checkout@v3
       with:
-        repository: isabelle-prover/mirror-afp-2025-1
+        repository: isabelle-prover/mirror-afp-2026
         path: afp
 
     - name: Set AFP component base
@@ -30,6 +33,13 @@ runs:
       shell: bash
       run: |
         echo "ISABELLE=$ISABELLE_HOME/bin/isabelle" >> $GITHUB_ENV
+
+    - name: Use the JDK bundled with Isabelle
+      shell: bash
+      run: |
+        JAVA_HOME=$("$ISABELLE" getenv -b JAVA_HOME)
+        echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+        echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
 
     - name: Cache heap images
       uses: actions/cache@v3

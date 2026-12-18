@@ -5,11 +5,20 @@ ifndef V
 endif
 
 PLUGIN_DIR := $(shell pwd)
-ISABELLE_HOME ?= /Applications/Isabelle2025-2.app
-ISABELLE ?= $(if $(wildcard $(ISABELLE_HOME)/bin/isabelle),$(ISABELLE_HOME)/bin/isabelle,$(ISABELLE_HOME)/isabelle)
-JEDIT_DIR := $(shell ls -d $(ISABELLE_HOME)/contrib/jedit-* 2>/dev/null | head -1)
+ISABELLE_VERSION ?= Isabelle2026
+ISABELLE_HOME ?= /Applications/$(ISABELLE_VERSION).app
+ifneq ($(wildcard $(ISABELLE_HOME)/bin/isabelle),)
+ISABELLE_INSTALLATION_HOME := $(abspath $(ISABELLE_HOME))
+else ifneq ($(wildcard $(ISABELLE_HOME)/isabelle),)
+ISABELLE_INSTALLATION_HOME := $(abspath $(ISABELLE_HOME)/..)
+else
+$(warning Cannot find Isabelle under $(ISABELLE_HOME)/bin/isabelle or $(ISABELLE_HOME)/isabelle; treating ISABELLE_HOME as the installation root)
+ISABELLE_INSTALLATION_HOME := $(abspath $(ISABELLE_HOME))
+endif
+ISABELLE ?= $(ISABELLE_INSTALLATION_HOME)/bin/isabelle
+JEDIT_DIR := $(shell ls -d $(ISABELLE_INSTALLATION_HOME)/contrib/jedit-* 2>/dev/null | head -1)
 JEDIT_JAR ?= $(JEDIT_DIR)/jedit5.7.0-patched/jedit.jar
-SCALA_HOME ?= $(ISABELLE_HOME)/contrib/scala-3.3.4
+SCALA_HOME ?= $(firstword $(wildcard $(ISABELLE_INSTALLATION_HOME)/contrib/scala-3.*))
 SCALAC ?= $(SCALA_HOME)/bin/scalac
 SCALAC_FLAGS ?= -deprecation -feature -unchecked -Werror -Wunused:imports,privates,locals,params -Xlint:all -Wvalue-discard -Wnonunit-statement
 # Test flags mirror the production flags except for -Wnonunit-statement:
@@ -18,7 +27,7 @@ SCALAC_FLAGS ?= -deprecation -feature -unchecked -Werror -Wunused:imports,privat
 # assertion. Keep -Werror and -Wvalue-discard — they catch real mistakes
 # without interfering with idiomatic test bodies.
 TEST_SCALAC_FLAGS ?= -deprecation -feature -unchecked -Werror -Wunused:imports,privates,locals,params -Xlint:all -Wvalue-discard
-ISABELLE_JAR ?= $(ISABELLE_HOME)/lib/classes/isabelle.jar
+ISABELLE_JAR ?= $(ISABELLE_INSTALLATION_HOME)/lib/classes/isabelle.jar
 JAVA_HOME ?= $(shell $(ISABELLE) getenv -b JAVA_HOME 2>/dev/null)
 JAVA ?= $(if $(JAVA_HOME),$(JAVA_HOME)/bin/java,java)
 JAR ?= $(if $(JAVA_HOME),$(JAVA_HOME)/bin/jar,jar)
@@ -36,7 +45,7 @@ LIB_CLASSPATH = $(shell echo $(LIB_JARS) | tr ' ' ':')
 BUILD_DIR ?= $(PLUGIN_DIR)/build
 CLASSES_DIR ?= $(BUILD_DIR)/classes
 JAR_FILE ?= $(BUILD_DIR)/isabelle_assistant.jar
-INSTALL_DIR ?= $(HOME)/.isabelle/Isabelle2025-2/jedit/jars
+INSTALL_DIR ?= $(HOME)/.isabelle/$(ISABELLE_VERSION)/jedit/jars
 
 # I/Q Plugin (dependency for proof verification features).
 # Compilation silently failed on an obscure scalac error if neither JAR
@@ -115,7 +124,7 @@ $(CLASSES_DIR)/.resources: $(RESOURCE_FILES) $(PROMPT_FILES) | $(CLASSES_DIR)
 $(CLASSES_DIR):
 	mkdir -p $(CLASSES_DIR)
 
-ISABELLE_SETTINGS_DIR ?= $(HOME)/.isabelle/Isabelle2025-2/etc
+ISABELLE_SETTINGS_DIR ?= $(HOME)/.isabelle/$(ISABELLE_VERSION)/etc
 COMPONENT_LINE := init_component "$(PLUGIN_DIR)"
 
 install: iq-install $(JAR_FILE)

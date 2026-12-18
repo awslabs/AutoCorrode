@@ -18,6 +18,11 @@ read those two methods for the catalogue. Select individual tests with `-t`.
 
 package isabelle.ic2
 
+/* Isabelle2026 compiles with -Yexplicit-nulls, under which Java interop yields
+   `T | Null`; restore the pre-2026 typing, as Isabelle itself does in
+   Pure/General/{http,mail,graphics_file}.scala. */
+import scala.language.unsafeNulls
+
 import isabelle._
 
 import java.io.{ByteArrayOutputStream, PrintStream}
@@ -151,7 +156,7 @@ Usage: isabelle ic2_test [OPTIONS] MODE [DIR]
         "  imports Main\n" +
         "begin\n\n" +
         "lemma " + name + "_1: \"(n::nat) + 0 = n\" by simp\n\n" +
-        "ML ‹OS.Process.sleep (Time.fromReal " + secs + ")›\n\n" +
+        "ML ‹Time.sleep (Time.fromReal " + secs + ")›\n\n" +
         "lemma " + name + "_2: \"(n::nat) * 1 = n\" by simp\n\n" +
         "end\n"
       Files.write(file, body.getBytes("UTF-8"))
@@ -172,7 +177,7 @@ Usage: isabelle ic2_test [OPTIONS] MODE [DIR]
         "  imports Main\n" +
         "begin\n\n" +
         "lemma " + dependency + "_1: \"(n::nat) + 0 = n\" by simp\n\n" +
-        "ML ‹OS.Process.sleep (Time.fromReal " + secs + ")›\n\n" +
+        "ML ‹Time.sleep (Time.fromReal " + secs + ")›\n\n" +
         "lemma " + dependency + "_2: \"(n::nat) * 1 = n\" by simp\n\n" +
         "end\n"
       val targetBody =
@@ -202,7 +207,7 @@ Usage: isabelle ic2_test [OPTIONS] MODE [DIR]
         "begin\n\n" +
         "ML_command ‹\n" +
         "  writeln \"IC2_INCREMENTAL_SLEEP_BEGIN\";\n" +
-        "  OS.Process.sleep (Time.fromReal " + secs + ");\n" +
+        "  Time.sleep (Time.fromReal " + secs + ");\n" +
         "  writeln \"IC2_INCREMENTAL_SLEEP_END\"\n" +
         "›\n\n" +
         "ML_command ‹writeln \"IC2_INCREMENTAL_MARKER_0\"›\n\n" +
@@ -1910,14 +1915,14 @@ Usage: isabelle ic2_test [OPTIONS] MODE [DIR]
             .exists(_.endsWith("/" + base_name_of(slowDependency) + ".thy")) ||
           !JSON.int(timeout, "line").exists(_ > 0) ||
           JSON.string(timeout, "keyword").forall(_.isEmpty) ||
-          !JSON.string(timeout, "preview").exists(_.contains("OS.Process.sleep")))
+          !JSON.string(timeout, "preview").exists(_.contains("Time.sleep")))
         error("timeout should identify theory/file/line/keyword/preview, got " +
           JSON.Format(timeout))
 
       val rendered = ic2("check status -n " + n)
       val renderedText = rendered.out.mkString + rendered.err.mkString
       if (rendered.rc != 0 || !renderedText.contains("command timeout:") ||
-          !renderedText.contains("OS.Process.sleep"))
+          !renderedText.contains("Time.sleep"))
         error("check status should render the retained timeout command, rc=" +
           rendered.rc + " output=" + renderedText)
 
@@ -2861,7 +2866,7 @@ Usage: isabelle ic2_test [OPTIONS] MODE [DIR]
         ("session " + sess + " = HOL +\n  theories\n    Slow_Thy\n").getBytes("UTF-8"))
       Files.write(sdir.resolve("Slow_Thy.thy"),
         ("theory Slow_Thy\n  imports Main\nbegin\n" +
-         "ML \\<open>OS.Process.sleep (Time.fromSeconds 30)\\<close>\n" +
+         "ML \\<open>Time.sleep (Time.fromSeconds 30)\\<close>\n" +
          "end\n").getBytes("UTF-8"))
 
       val cmd =

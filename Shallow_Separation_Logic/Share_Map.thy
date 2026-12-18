@@ -478,7 +478,7 @@ lemma rbt_share_map_decompose_generic:
 proof (induct rule: rbt_share_map_induct)
   case 1
   then show ?case
-    by (clarsimp simp add: asat_def asepconj_simp)
+    by (clarsimp simp add: asat_def asepconj_simp emp_def)
 next
   case (2 k sh v m)
   then have ND': \<open>rbt_share_map_\<alpha> m k = No_Value\<close>
@@ -505,7 +505,7 @@ lemma rbt_share_map_decompose_by_domain:
 proof (induct rule: rbt_share_map_induct)
   case 1
   then show ?case
-    by (auto simp add: asat_def asepconj_simp)
+    by (auto simp add: asat_def asepconj_simp emp_def)
 next
   case (2 k sh v m)
   then have ND': \<open>rbt_share_map_\<alpha> m k = No_Value\<close>
@@ -527,7 +527,7 @@ next
     by (auto simp add: rbt_share_map_dom')
   moreover from this and \<open>k \<notin> rbt_share_map_dom m\<close> 
   have \<open>mset_set (rbt_share_map_dom ?m') = mset_set (rbt_share_map_dom m) + {# k #}\<close>
-    by (metis Un_insert_right add_mset_add_single mset_set.insert rbt_share_map_dom_finite sup_bot.comm_neutral)
+    by (metis Un_insert_right add_single_right_eq_add_mset[symmetric] mset_set.insert rbt_share_map_dom_finite sup_bot.comm_neutral)
   ultimately show ?case
     by simp
 qed

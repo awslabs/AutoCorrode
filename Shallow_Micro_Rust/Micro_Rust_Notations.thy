@@ -591,7 +591,7 @@ fun shadow_check ctxt kind name T pos have_backend =
       else
         let
           \<comment>\<open>Render the constant via \<^ML>\<open>Syntax.pretty_term\<close> so name-space markup
-            (\<^verbatim>\<open>Name_Space.markup\<close> + \<^verbatim>\<open>Markup.const\<close>) is attached and ctrl-click
+            (\<^verbatim>\<open>Name_Space.markups\<close> + \<^verbatim>\<open>Markup.const\<close>) is attached and ctrl-click
             jumps to the defining \<^verbatim>\<open>definition\<close>/\<^verbatim>\<open>fun\<close>/\<^verbatim>\<open>primrec\<close> command.\<close>
           val pretty_const = Syntax.pretty_term ctxt (Const (full_name, const_T))
           val msg = Pretty.string_of (Pretty.chunks
@@ -729,8 +729,8 @@ fun emit_use_markup_at_pos ctxt kind name pos =
           val const_markup =
             (case head_const hol_term of
                SOME c =>
-                 [Name_Space.markup (Consts.space_of (Proof_Context.consts_of ctxt)) c,
-                  Markup.keyword3]
+                 Name_Space.markups (Consts.space_of (Proof_Context.consts_of ctxt)) c @
+                 [Markup.keyword3]
              | NONE => [])
         in
           app (Context_Position.report ctxt pos) (notation_markup @ const_markup)
@@ -886,11 +886,16 @@ fun check_forced_kind kind ctxt t =
   a bespoke grammar production + AST translation (see
   \<open>emit_bespoke_syntax\<close>): the dispatch-table entry alone is useless if the
   use site never parses.\<close>
-fun is_grammatical_name name =
-  let val remove_colons = String.translate (fn #":" => "" | c => String.str c)
-  in Symbol_Pos.is_identifier name
-       orelse Symbol_Pos.is_identifier (remove_colons name)
+fun is_identifier_path name =
+  let
+    val segments = String.tokens (fn c => c = #":") name
+  in
+    not (null segments)
+      andalso space_implode "::" segments = name
+      andalso forall Symbol_Pos.is_identifier segments
   end;
+
+fun is_grammatical_name name = is_identifier_path name;
 
 \<comment>\<open>For a non-grammatical rust name (turbofish/macro), emit a bespoke
   grammar production so the surface token parses, then funnel it back into

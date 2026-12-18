@@ -6,9 +6,16 @@ theory Simple_Word_Enums
     Misc.ListAdditional
     Misc.Result
     Misc.Debug_Logging
+    "HOL-Library.Sorting_Algorithms"
   keywords "simple_word_enum" :: thy_decl
     and "simple_word_enum_benchmark" :: thy_decl
 begin
+
+(* The sorting library exports generic open names that collide with existing
+   downstream uses of List.sorted and free variables named key. This theory
+   qualifies Sorting_Algorithms.sorted and does not use Comparator.key. *)
+hide_const (open) Sorting_Algorithms.sorted Comparator.key
+
 (*>*)
 
 section\<open>Simple word enums\<close>
@@ -24,9 +31,10 @@ For a declaration
     Answer = \<open>0x42\<close>
   | Best   = \<open>0x72\<close>\<close>
 
-where \<^verbatim>\<open>(32)\<close> is the width of the representing word type. Each value is an ordinary term, so it
-may be any expression of that type; note that hexadecimal literals must be given in a cartouche,
-as the outer syntax lexes \<^verbatim>\<open>0x42\<close> as two tokens. Plain decimal numerals need no cartouche.
+where \<^verbatim>\<open>(32)\<close> is the width of the representing word type. Each value must be a numeral
+of that type; expressions and named constants are rejected. Hexadecimal numerals must be given
+in a cartouche, as the outer syntax lexes \<^verbatim>\<open>0x42\<close> as two tokens. Plain decimal numerals
+need no cartouche.
 
 An optional \<^verbatim>\<open>urust: "Name"\<close> clause may follow the type name:
 
@@ -44,10 +52,14 @@ The command generates, for the type \<^verbatim>\<open>T = my_enum\<close> and e
     \<^verbatim>\<open>T_variants_distinct\<close>, stating that its \<^verbatim>\<open>unat\<close> images are distinct;
   \<^item> the type \<^verbatim>\<open>T\<close> itself, as a \<^verbatim>\<open>typedef\<close> over \<^verbatim>\<open>set (map unat T_variants)\<close>, with
     \<^verbatim>\<open>setup_lifting\<close> applied;
-  \<^item> one constant \<^verbatim>\<open>Ci :: T\<close> per variant, by \<^verbatim>\<open>lift_definition\<close>, with the transfer rules
-    collected in the named theorem bundles \<^verbatim>\<open>T_rep_defs\<close> (the \<^verbatim>\<open>rep_eq\<close>s) and \<^verbatim>\<open>T_defs\<close>
-    (the \<^verbatim>\<open>abs_eq\<close>s). Each is aliased under \<^verbatim>\<open>T.Ci\<close> as well, so variants can be named either
-    bare or type-qualified, as \<^verbatim>\<open>datatype\<close> constructors can;
+  \<^item> one constant \<^verbatim>\<open>Ci :: T\<close> per variant, with the usual \<^verbatim>\<open>lift_definition\<close> facts and
+    transfer rule. At global theory level the closed, nullary definitions are installed in one
+    checked theory update; inside a locale or other local target the general
+    \<^verbatim>\<open>lift_definition\<close> path is retained. The representation and abstraction equations are
+    collected in the named theorem bundles \<^verbatim>\<open>T_rep_defs\<close> (the \<^verbatim>\<open>rep_eq\<close>s) and
+    \<^verbatim>\<open>T_defs\<close> (the \<^verbatim>\<open>abs_eq\<close>s). Each constant uses the same non-mandatory type
+    qualification as a \<^verbatim>\<open>datatype\<close> constructor, so variants can be named either bare or as
+    \<^verbatim>\<open>T.Ci\<close>;
   \<^item> \<^verbatim>\<open>T_all :: T list\<close>, the list of all inhabitants, together with \<^verbatim>\<open>T_all_concrete\<close> (a
     \<^verbatim>\<open>[code]\<close> equation presenting it as the literal list \<^verbatim>\<open>[C1, ..., Cn]\<close>),
     \<^verbatim>\<open>T_all_distinct\<close> and \<^verbatim>\<open>T_all_total\<close>;
@@ -65,6 +77,106 @@ without invoking the full simplifier on the numerals themselves. This keeps the 
 lemmas map_simplifier_base = list.map simp_thms if_True if_False
     eq_numeral_simps one_neq_zero old.nat.distinct eq_numeral_Suc pred_numeral_simps num.distinct
     num.inject
+
+text\<open>Backing-word distinctness is checked by HOL's merge sort followed by a linear scan
+for equal neighbours. The following facts connect that executable check to
+\<^const>\<open>distinct\<close>.\<close>
+
+lemma simple_word_enum_distinct_adj_iff_distinct_if_sorted:
+  assumes \<open>List.sorted xs\<close>
+  shows \<open>distinct_adj xs \<longleftrightarrow> distinct xs\<close>
+proof -
+  have \<open>distinct_adj xs \<longleftrightarrow> sorted_wrt (<) xs\<close>
+    using assms
+    by (auto simp: distinct_adj_conv_nth sorted_wrt_iff_nth_Suc_transp
+        sorted_iff_nth_Suc iff: antisym_conv1)
+  also have \<open>\<dots> \<longleftrightarrow> List.sorted xs \<and> distinct xs\<close>
+    by (rule strict_sorted_iff)
+  also have \<open>\<dots> \<longleftrightarrow> distinct xs\<close>
+    using assms by simp
+  finally show ?thesis .
+qed
+
+lemma simple_word_enum_comparator_sorted_default_iff:
+  \<open>Sorting_Algorithms.sorted (default :: 'a::linorder comparator) xs \<longleftrightarrow>
+    List.sorted xs\<close>
+proof (induction xs)
+  case Nil
+  then show ?case by simp
+next
+  case (Cons x xs)
+  show ?case
+  proof
+    assume sorted: \<open>Sorting_Algorithms.sorted default (x # xs)\<close>
+    then have \<open>Sorting_Algorithms.sorted default xs\<close>
+      by (rule Sorting_Algorithms.sorted_Cons_imp_sorted)
+    with Cons.IH have \<open>List.sorted xs\<close>
+      by simp
+    moreover have \<open>y \<in> set xs \<Longrightarrow> x \<le> y\<close> for y
+      using Sorting_Algorithms.sorted_Cons_imp_not_less[OF sorted]
+      by (simp add: not_less)
+    ultimately show \<open>List.sorted (x # xs)\<close>
+      by simp
+  next
+    assume sorted: \<open>List.sorted (x # xs)\<close>
+    then have \<open>List.sorted xs\<close>
+      by simp
+    with Cons.IH have \<open>Sorting_Algorithms.sorted default xs\<close>
+      by simp
+    then show \<open>Sorting_Algorithms.sorted default (x # xs)\<close>
+    proof (rule Sorting_Algorithms.sorted_ConsI)
+      fix y ys
+      assume \<open>xs = y # ys\<close>
+      with sorted show \<open>compare default x y \<noteq> Greater\<close>
+        by (simp add: not_less)
+    qed
+  qed
+qed
+
+lemma simple_word_enum_mergesort_sorted:
+  \<open>List.sorted
+    (Sorting_Algorithms.mergesort
+      (default :: 'a::linorder comparator) xs)\<close>
+  apply (rule simple_word_enum_comparator_sorted_default_iff[THEN iffD1])
+  by simp
+
+lemma simple_word_enum_distinct_iff_distinct_adj_mergesort:
+  \<open>distinct xs \<longleftrightarrow>
+    distinct_adj
+      (Sorting_Algorithms.mergesort
+        (default :: 'a::linorder comparator) xs)\<close>
+proof -
+  have sorted:
+    \<open>List.sorted
+      (Sorting_Algorithms.mergesort
+        (default :: 'a comparator) xs)\<close>
+    by (rule simple_word_enum_mergesort_sorted)
+  have mset:
+    \<open>mset
+      (Sorting_Algorithms.mergesort
+        (default :: 'a comparator) xs) = mset xs\<close>
+    by simp
+  show ?thesis
+    using simple_word_enum_distinct_adj_iff_distinct_if_sorted[OF sorted]
+      mset_eq_imp_distinct_iff[OF mset]
+    by blast
+qed
+
+lemma simple_word_enum_distinct_iff_distinct_adj_mergesort_int:
+  \<open>distinct (xs :: nat list) \<longleftrightarrow>
+    distinct_adj
+      (Sorting_Algorithms.mergesort comparator_linordered_group (map int xs))\<close>
+  using simple_word_enum_distinct_iff_distinct_adj_mergesort[of \<open>map int xs\<close>]
+  by (simp add: distinct_map inj_on_def inj_def inj_of_nat)
+
+text\<open>Each lifted variant needs the corresponding backing word to occur in the image of the
+complete variant list. Proving all such facts from the list equation at once keeps the shared
+list opaque, instead of expanding and searching it separately for every variant.\<close>
+
+lemma simple_word_enum_map_members:
+  assumes \<open>xs = ys\<close>
+  shows \<open>list_all (\<lambda>y. f y \<in> set (map f xs)) ys\<close>
+  using assms by (simp add: list_all_iff)
 
 text\<open>The two facts the generated \<^verbatim>\<open>T_all_distinct\<close> and \<^verbatim>\<open>T_all_total\<close> proofs rest on, stated
 once here so that the per-enum proofs are a single \<^verbatim>\<open>rule\<close> application rather than a search.
@@ -198,8 +310,9 @@ sig
      its elapsed time under a name; the accumulated log is printed as a breakdown when timing
      is on. The timer is carried explicitly (in enum_info) rather than through global state,
      so a plugin records into the same log the command prints, and parallel runs stay
-     independent. Modelled on Crush's Crush_Time (Crush/time.ML), pared down: the phases run
-     once each, so per-name statistics/percentiles are unnecessary here. *)
+     independent. Unlike the general fine-grained timing support, this timer is deliberately
+     pared down: the phases run once each, so per-name statistics and percentiles are
+     unnecessary here. *)
   type timer
 
   (* Timing is off unless this config is set, so a bare declaration is silent as before. *)
@@ -219,6 +332,11 @@ sig
   val timer_total: timer -> Timing.timing
   (* Render a timer's log as an indented, human-readable breakdown under `title`. *)
   val format_timer_report: string -> timer -> string
+
+  (* Select how the per-variant constants are defined. The normal command uses Auto_Path:
+     the batched path at global theory level, and Isabelle's general lifting path for every
+     other local target. The explicit alternatives are exposed for benchmarking. *)
+  datatype variant_const_path = Auto_Path | Global_Path | Lifting_Path
 
   (* Everything a plugin needs to know about a freshly-declared enum. All of it is computed
      by the command anyway; this record just hands it on. Constants and theorems have been
@@ -264,10 +382,17 @@ sig
      `report` prints the human-readable summary of generated items. The tuple is
      (plugin filter, word width, type binding, optional uRust name,
       (variant binding, value term string) list), where the filter is the still-unevaluated
-     form Plugin_Name.parse_filter yields. The benchmark command reuses this to drive many
-     enums under one timer. *)
+     form Plugin_Name.parse_filter yields. *)
   val simple_word_enum_core:
     { timer: timer, report: bool } ->
+    (Proof.context -> Plugin_Name.filter) * int * binding * string option *
+      (binding * string) list ->
+    local_theory -> local_theory
+
+  (* As above, but with an explicit variant-constant path. This is intended for controlled
+     comparisons; ordinary declarations should use simple_word_enum_core. *)
+  val simple_word_enum_core_with_path:
+    { timer: timer, report: bool, variant_const_path: variant_const_path } ->
     (Proof.context -> Plugin_Name.filter) * int * binding * string option *
       (binding * string) list ->
     local_theory -> local_theory
@@ -318,6 +443,8 @@ fun format_timer_report (title: string) (timer: timer) =
       replicate_string (2 * (d + 1)) " " ^ name ^ ": " ^ Timing.message t
   in title :: map fmt (timer_entries timer) |> cat_lines end
 
+datatype variant_const_path = Auto_Path | Global_Path | Lifting_Path
+
 type enum_info = {
   type_name: string,
   urust_name: string option,
@@ -346,6 +473,49 @@ type enum_info = {
   report: bool
 }
 
+fun morph_case_result phi
+    ({ case_const, case_def, match_def, index_def, indices }:
+      Case_For_Typedef.case_result) : Case_For_Typedef.case_result =
+  { case_const = Morphism.term phi case_const,
+    case_def = Morphism.thm phi case_def,
+    match_def = Morphism.thm phi match_def,
+    index_def = Morphism.thm phi index_def,
+    indices = map (Morphism.thm phi) indices }
+
+fun morph_enum_info phi
+    ({ type_name, urust_name, absT, wordT, width, variant_bindings,
+       variant_consts, words, variants_const, variants_def, variants_distinct,
+       variants_alt, all_const, all_def, all_concrete, all_distinct, all_total,
+       type_definition, Abs_name, Rep_name, case_result, rep_defs, defs, timer,
+       report }: enum_info) : enum_info =
+  { type_name = type_name,
+    urust_name = urust_name,
+    absT = Morphism.typ phi absT,
+    wordT = Morphism.typ phi wordT,
+    width = width,
+    variant_bindings = map (Morphism.binding phi) variant_bindings,
+    variant_consts = map (Morphism.term phi) variant_consts,
+    words = map (Morphism.term phi) words,
+    variants_const = Morphism.term phi variants_const,
+    variants_def = Morphism.thm phi variants_def,
+    variants_distinct = Morphism.thm phi variants_distinct,
+    variants_alt = Morphism.thm phi variants_alt,
+    all_const = Morphism.term phi all_const,
+    all_def = Morphism.thm phi all_def,
+    all_concrete = Morphism.thm phi all_concrete,
+    all_distinct = Morphism.thm phi all_distinct,
+    all_total = Morphism.thm phi all_total,
+    type_definition = Morphism.thm phi type_definition,
+    Abs_name = Abs_name,
+    Rep_name = Rep_name,
+    case_result = morph_case_result phi case_result,
+    rep_defs = rep_defs,
+    defs = defs,
+    timer = timer,
+    report = report }
+
+val transfer_enum_info = morph_enum_info o Morphism.transfer_morphism
+
 (* The plugin mechanism is Isabelle's own (Pure/Tools/plugin.ML), as used by datatype,
    typedef and bnf_lfp_size: registered plugins run by default and are selected per
    declaration with the `(plugins only:/del: ...)` group. *)
@@ -355,8 +525,14 @@ structure Enum_Plugin = Plugin(type T = enum_info)
    introduce sit beside the enum's own. Note we deliberately do *not* re-root the background
    naming the way Typedef.interpretation does: that would discard an enclosing local target
    (e.g. an `experiment`), and the enum's own constants --- `case_T` in particular --- live
-   inside it. *)
-fun interpretation name f = Enum_Plugin.interpretation name f
+   inside it.
+
+   An interpretation may first meet an enum when two independent theory branches merge.
+   Transfer the stored payload into that merged theory before the plugin combines its
+   theorems with the enum's theorems, as Ctr_Sugar does for its plugin payload. *)
+fun interpretation name f =
+  Enum_Plugin.interpretation name (fn info => fn lthy =>
+    f (transfer_enum_info (Proof_Context.theory_of lthy) info) lthy)
 
 (* Naming conventions for the generated constants and facts. *)
 fun variants_name type_name = type_name ^ "_variants"
@@ -384,7 +560,7 @@ fun note_thm name attrs thm lthy =
 fun define_const name rhs lthy =
   let
     val binding = Binding.name name
-    val ((_, (_, def_thm)), lthy) = Specification.definition
+    val ((_, (_, def_thm)), lthy) = Specification.definition {verbose = false}
       (SOME (binding, NONE, NoSyn)) [] []
       ((Binding.name (name ^ "_def"), []), Logic.mk_equals (Free (name, fastype_of rhs), rhs))
       lthy
@@ -392,12 +568,11 @@ fun define_const name rhs lthy =
     val phi = Local_Theory.target_morphism lthy
   in ((const, Morphism.thm phi def_thm), lthy) end
 
-(* Simp set for the small membership goals discharged along the way. Deliberately a
-   [simp only:]-style set: the variants are word numerals, and letting the default simp set
-   loose on them is what makes the hand-written version slow for long lists. *)
-fun member_simps ctxt =
-  clear_simpset ctxt addsimps
-    @{thms eq_onp_same_args list.map comp_def snd_conv in_set_cons simp_thms}
+(* Apply HOL's built-in `eval` method to a closed generated goal. *)
+fun closed_eval_tac ctxt =
+  Context_Tactic.NO_CONTEXT_TACTIC ctxt
+    (Method.method_cmd ctxt
+      (Token.make_src (\<^method>\<open>eval\<close>, Position.none) []) ctxt [])
 
 (* Step 1: define T_variants = [w1, ..., wn] and prove distinct (map unat T_variants). *)
 fun define_variants type_name wordT words lthy =
@@ -405,19 +580,45 @@ fun define_variants type_name wordT words lthy =
     val ((const, def_thm), lthy) =
       define_const (variants_name type_name) (HOLogic.mk_list wordT words) lthy
 
-    (* distinct (list.map unat T_variants).
-
-       This is the most expensive generated proof --- the goal is quadratic in the number of
-       variants --- and it does use the default simp set, deliberately: reducing \<^verbatim>\<open>unat\<close> of a
-       numeral needs the word simp rules, and a hand-picked [simp only:] set that discharges
-       it could not be found. \<^verbatim>\<open>code_simp\<close> is dramatically worse (it does not terminate on a
-       few dozen variants). Measured on 120 variants: ~2s. *)
+    (* distinct (list.map unat T_variants). *)
     val unatT = wordT --> HOLogic.natT
     val unat = Const (\<^const_name>\<open>unsigned\<close>, unatT)
     val mapped = \<^Const>\<open>map wordT HOLogic.natT\<close> $ unat $ const
     val goal = HOLogic.mk_Trueprop (\<^Const>\<open>distinct HOLogic.natT\<close> $ mapped)
-    val distinct_thm = Goal.prove lthy [] [] goal (fn { context = ctxt, ... } =>
-      Local_Defs.unfold_tac ctxt [def_thm] THEN simp_tac ctxt 1)
+    val distinct_thm = Goal.prove lthy [] [] goal (fn {context = ctxt, ...} =>
+      (* Direct simp avoids eval's substantial fixed code-generation cost, but grows
+         quadratically with the number of variants. Local benchmarks put the crossover
+         near 100 variants. This cutoff is only a heuristic, but works well enough in
+         practice; exactly 100 variants takes the scalable eval path.
+
+         Applying the merge-sort distinctness lemma does not make simp a cheap n*log(n)
+         alternative. `mergesort_is_sort` is a simp rule that rewrites merge sort to
+         insertion sort; deleting it leaves merge sort opaque because its recursive
+         equation is a code equation, not a simp rule. Shape-specific recursive simp
+         rules can retain the n*log(n) comparison count, but simp must then reduce
+         length/div/take/drop/merge and construct all intermediate proof terms. In local
+         benchmarks this took about 15 s for 256 variants and 56 s for 512, versus about
+         2 s and 4 s with eval. *)
+      if length words < 100 then
+        Local_Defs.unfold_tac ctxt [def_thm] THEN
+        simp_tac ctxt 1
+      else
+        let
+          (* Normalize the backing words, cast the naturals injectively to integers, then
+             evaluate HOL's merge sort followed by distinct_adj. Keep mergesort and its
+             efficient integer comparator opaque to simp: their code equations are used
+             by eval after the surrounding word and list expressions have been normalized. *)
+          val eval_ctxt =
+            ctxt |> Simplifier.del_simps
+              [@{thm Sorting_Algorithms.mergesort_is_sort},
+               @{thm comparator_linordered_group_def}]
+        in
+          Local_Defs.unfold_tac ctxt [def_thm] THEN
+          resolve_tac ctxt
+            [@{thm simple_word_enum_distinct_iff_distinct_adj_mergesort_int[THEN iffD2]}] 1 THEN
+          simp_tac eval_ctxt 1 THEN
+          closed_eval_tac eval_ctxt
+        end)
     val (distinct_thm, lthy) =
       note_thm (variants_distinct_name type_name) [] distinct_thm lthy
   in ((const, def_thm, distinct_thm, mapped), lthy) end
@@ -432,7 +633,7 @@ fun define_typedef type_binding mapped_variants variants_def lthy =
               rule applications so that the cost does not grow with the variant list. *)
            (fn ctxt =>
               Local_Defs.unfold_tac ctxt [variants_def] THEN
-              simp_tac (clear_simpset ctxt addsimps @{thms list.map list.set}) 1 THEN
+              simp_tac (ctxt |> Simplifier.clear_simpset |> Simplifier.add_simps @{thms list.map list.set}) 1 THEN
               resolve_tac ctxt @{thms exI} 1 THEN
               resolve_tac ctxt @{thms insertI1} 1)
     val (_, lthy) =
@@ -440,17 +641,81 @@ fun define_typedef type_binding mapped_variants variants_def lthy =
         (#type_definition typedef_info) lthy
   in ((typ_info, typedef_info), lthy) end
 
-(* Step 3: one lift_definition per variant, tagging rep_eq/abs_eq into the two bundles. *)
-fun define_variant_consts type_name absT variants_def (rep_defs, defs) variant_specs lthy =
+type prepared_variant = {
+  binding: binding,
+  def_name: binding,
+  rhs: term,
+  rsp_thm: thm,
+  member_thm: thm
+}
+
+type generated_variant = {
+  binding: binding,
+  const: term,
+  rsp_thm: thm,
+  transfer: thm,
+  abs_eq: thm,
+  rep_eq: thm
+}
+
+(* Step 3: define one constant per variant, tagging rep_eq/abs_eq into the two bundles. *)
+fun define_variant_consts timer variant_const_path type_name absT variants_def type_definition_thm
+      (rep_defs, defs) variant_specs lthy =
   let
-    fun define (binding, word) lthy =
+    val (variants_const, words_term) = Thm.prop_of variants_def |> Logic.dest_equals
+    val words = map snd variant_specs
+    val wordT = fastype_of (hd words)
+    val unat = Const (\<^const_name>\<open>unsigned\<close>, wordT --> HOLogic.natT)
+    val member_thms = phase timer "membership_facts" (fn () =>
+      let
+        val all_members =
+          @{thm simple_word_enum_map_members}
+          |> Drule.infer_instantiate lthy
+              [(("xs", 0), Thm.cterm_of lthy variants_const),
+               (("ys", 0), Thm.cterm_of lthy words_term),
+               (("f", 0), Thm.cterm_of lthy unat)]
+          |> (fn thm => thm OF [variants_def RS @{thm meta_eq_to_obj_eq}])
+        val member_thms =
+          Simplifier.simplify
+            (lthy |> Simplifier.clear_simpset |> Simplifier.add_simps
+              @{thms list_all_Cons_iff list_all_Nil_iff atomize_conj[symmetric]})
+            all_members
+          |> Conjunction.elim_conjunctions
+          |> filter_out (fn thm => Thm.prop_of thm aconv \<^prop>\<open>True\<close>)
+        val _ =
+          if length member_thms = length variant_specs then ()
+          else error "internal error: wrong number of simple-word-enum membership facts"
+      in member_thms end)
+
+    val qty_name = fst (dest_Type absT)
+    val { quot_thm, ... } = the (Lifting_Info.lookup_quotients lthy qty_name)
+    val raw_rel = Lifting_Util.quot_thm_rel quot_thm
+
+    fun prepare ((binding, word), member_thm) : prepared_variant =
       let
         val rhs = Const (\<^const_name>\<open>unsigned\<close>, fastype_of word --> HOLogic.natT) $ word
-        val (ld, lthy) = Lifting_Def.lift_def
-          { notes = true } (binding, NoSyn) absT rhs
-          (fn ctxt =>
-             Local_Defs.unfold_tac ctxt [variants_def] THEN
-             simp_tac (member_simps ctxt) 1) [] lthy
+        (* Non-mandatory qualification gives the constant both the short access \<^verbatim>\<open>Ci\<close>
+           and the datatype-style access \<^verbatim>\<open>T.Ci\<close> from a single namespace declaration. *)
+        val qualified_binding = Binding.qualify false type_name binding
+        val def_name = Thm.make_def_binding true qualified_binding
+        val rsp_goal = HOLogic.mk_Trueprop (raw_rel $ rhs $ rhs)
+        val rsp_thm =
+          Goal.prove lthy [] [] rsp_goal (fn { context = ctxt, ... } =>
+            simp_tac
+              (ctxt |> Simplifier.clear_simpset
+                    |> Simplifier.add_simps [@{thm eq_onp_same_args}, member_thm]) 1)
+          |> Thm.close_derivation \<^here>
+      in
+        { binding = qualified_binding, def_name = def_name, rhs = rhs,
+          rsp_thm = rsp_thm, member_thm = member_thm }
+      end
+    val prepared =
+      phase timer "respectfulness" (fn () => map prepare (variant_specs ~~ member_thms))
+
+    fun define_lifted ({ binding, rhs, rsp_thm, ... }: prepared_variant) lthy =
+      let
+        val (ld, lthy) = Lifting_Def.add_lift_def
+          { notes = true } (binding, NoSyn) absT rhs rsp_thm [] lthy
         fun add_to bundle thm =
           Local_Theory.note ((Binding.empty,
             [Attrib.internal \<^here> (K (Named_Theorems.add bundle))]), [thm]) #> snd
@@ -459,15 +724,128 @@ fun define_variant_consts type_name absT variants_def (rep_defs, defs) variant_s
           |> (case Lifting_Def.rep_eq_of_lift_def ld of
                 SOME rep_eq => add_to rep_defs rep_eq
               | NONE => I)
-        (* Also reachable as `T.Ci`, the way datatype constructors are: alias the constant
-           under the type-qualified name. Non-mandatory qualification, so the bare `Ci` keeps
-           working and `T.Ci` becomes available for disambiguation --- exactly what
-           `Binding.qualify false` gives datatype's constructors (ctr_sugar.ML). *)
         val c = Lifting_Def.lift_const_of_lift_def ld
-        val lthy = Local_Theory.const_alias
-          (Binding.qualify false type_name binding) (dest_Const_name c) lthy
       in (c, lthy) end
-    val (consts, lthy) = fold_map define variant_specs lthy
+
+    fun define_with_lifting lthy =
+      phase timer "lift_definitions" (fn () => fold_map define_lifted prepared lthy)
+
+    (* Lifting_Def.add_lift_def supports arbitrary functions and arbitrary local targets.
+       These constructors are a much narrower case: every right-hand side is a closed nat,
+       every result is the same typedef, and at global theory level no locale parameters or
+       target morphisms have to be recorded. Calling add_lift_def once per constructor would
+       nevertheless perform one local-to-global theory update per constructor.
+
+       The global path below creates the same externally visible material in grouped updates:
+         - a checked definition Ci == Abs (unat wi);
+         - Ci.rsp, Ci.transfer, Ci.abs_eq, and Ci.rep_eq;
+         - the transfer-rule attribute and the T_defs/T_rep_defs bundle entries;
+         - the abstract code equation based on Ci.rep_eq.
+       It is restricted to Named_Target.is_theory. Locales, classes, and experiments retain
+       add_lift_def, whose declarations and morphisms are needed to preserve their semantics. *)
+    fun define_global lthy =
+      let
+        val abs_const = Lifting_Util.quot_thm_abs quot_thm
+        val rep_const = Lifting_Util.quot_thm_rep quot_thm
+
+        fun add_definition
+              ({ binding, def_name, rhs, ... }: prepared_variant) thy =
+          let
+            val (const, thy) =
+              Sign.declare_const_global ((binding, absT), NoSyn) thy
+            val ((_, def_thm), thy) =
+              Thm.add_def_global false false
+                (Thm.def_binding_optional binding def_name,
+                  Logic.mk_equals (const, abs_const $ rhs)) thy
+          in ((const, def_thm), thy) end
+
+        (* Thm.add_def_global false false is the ordinary checked definition primitive:
+           dependency and cycle checking remain enabled. The fold happens inside a single
+           background-theory transaction, so the enlarged theory is transferred back to the
+           local context once rather than after every constructor. *)
+        val (defined, lthy) =
+          phase timer "checked_definitions" (fn () =>
+            Local_Theory.background_theory_result
+              (fold_map add_definition prepared) lthy)
+
+        (* Install the public Ci_def facts through the local-theory interface. Besides naming
+           them, this transports the raw global theorems into the current target context. *)
+        val (def_thms, lthy) = phase timer "definition_notes" (fn () =>
+          let
+            val def_facts =
+              map2 (fn ({ def_name, ... }: prepared_variant) => fn (_, def_thm) =>
+                ((def_name, []), [([def_thm], [])])) prepared defined
+            val (noted_defs, lthy) = Local_Theory.notes def_facts lthy
+          in (map (the_single o snd) noted_defs, lthy) end)
+
+        (* For a nullary typedef constructor the standard lifting theorems have direct kernel
+           derivations. abs_eq is the object-logic form of Ci_def; rep_eq additionally uses
+           Abs_inverse and the already-proved membership fact; transfer is the same
+           Quotient_to_transfer rule used by Lifting_Def.generate_transfer_rules. *)
+        fun finish
+              (({ binding, rsp_thm, member_thm, ... }: prepared_variant),
+               ((const, _), def_thm)) : generated_variant =
+          let
+            val abs_eq = HOLogic.mk_obj_eq def_thm
+            val rep_abs =
+              (type_definition_thm RS @{thm type_definition.Abs_inverse}) OF [member_thm]
+            val repped_def =
+              Thm.combination (Thm.reflexive (Thm.cterm_of lthy rep_const)) def_thm
+            val rep_eq =
+              Thm.transitive repped_def (rep_abs RS @{thm eq_reflection})
+              |> HOLogic.mk_obj_eq
+            val transfer =
+              Lifting_Util.MRSL
+                ([quot_thm, rsp_thm, def_thm], @{thm Quotient_to_transfer})
+              |> Lifting_Term.parametrize_transfer_rule lthy
+          in
+            { binding = binding, const = const, rsp_thm = rsp_thm, transfer = transfer,
+              abs_eq = abs_eq, rep_eq = rep_eq }
+          end
+        val facts =
+          phase timer "lifting_facts" (fn () =>
+            map finish (prepared ~~ (defined ~~ def_thms)))
+
+        (* For nat -> typedef, Lifting_Def.register_code_eq selects the representation
+           equation as an abstract code equation. Register the same certificates together
+           in one theory update. *)
+        val lthy =
+          phase timer "code_equations" (fn () =>
+            Local_Theory.background_theory
+              (fold (fn ({ rep_eq, ... }: generated_variant) =>
+                Code.declare_abstract_eqn_global rep_eq) facts) lthy)
+
+        fun bundle_attr bundle =
+          Attrib.internal \<^here> (K (Named_Theorems.add bundle))
+        fun fact_notes
+              ({ binding, rsp_thm, transfer, abs_eq, rep_eq, ... }: generated_variant) =
+          let
+            val lhs_name = Binding.reset_pos binding
+            fun name suffix = Binding.qualify_name true lhs_name suffix
+          in
+            [((name "rsp", []), [([rsp_thm], [])]),
+             ((name "transfer", []), [([transfer], @{attributes [transfer_rule]})]),
+             ((name "abs_eq", []), [([abs_eq], [bundle_attr defs])]),
+             ((name "rep_eq", []), [([rep_eq], [bundle_attr rep_defs])])]
+          end
+        (* One notes operation gives the facts their standard lift_definition names and
+           installs the attributes/bundle entries without growing the context between
+           constructors. *)
+        val lthy =
+          phase timer "fact_notes" (fn () =>
+            Local_Theory.notes (maps fact_notes facts) lthy |> snd)
+      in (map #const facts, lthy) end
+
+    fun require_global lthy =
+      if Named_Target.is_theory lthy then define_global lthy
+      else error "simple_word_enum: global variant-constant path requires a global theory target"
+
+    val (consts, lthy) =
+      (case variant_const_path of
+        Auto_Path =>
+          if Named_Target.is_theory lthy then define_global lthy else define_with_lifting lthy
+      | Global_Path => require_global lthy
+      | Lifting_Path => define_with_lifting lthy)
     (* The constants come back as they were at definition time; re-resolve against the
        target so that later steps see proper Consts rather than Frees. *)
     val consts = map (fn c => Const (dest_Const_name c, absT)) consts
@@ -492,7 +870,7 @@ fun define_all type_name wordT absT Abs_name Rep_name defs variants_const varian
       (HOLogic.mk_eq (all_const, HOLogic.mk_list absT variant_consts))
     val concrete_thm = Goal.prove lthy [] [] concrete_goal (fn { context = ctxt, ... } =>
       Local_Defs.unfold_tac ctxt [all_def, variants_def] THEN
-      simp_tac (clear_simpset ctxt addsimps
+      simp_tac (ctxt |> Simplifier.clear_simpset |> Simplifier.add_simps
         (@{thms map_simplifier_base comp_def}
          @ map (Thm.symmetric o Simpdata.mk_eq) (Named_Theorems.get ctxt defs))) 1)
     val (concrete_thm, lthy) =
@@ -531,10 +909,11 @@ fun define_all type_name wordT absT Abs_name Rep_name defs variants_const varian
     val (total_thm, lthy) = note_thm (all_total_name type_name) [] total_thm lthy
   in ((all_const, all_def, concrete_thm, distinct_thm, total_thm, variants_alt_thm), lthy) end
 
-(* The core of the command, parameterised by a timer so the benchmark command can reuse it.
-   Each generation step is wrapped in `phase`; `report` controls whether the human-readable
-   summary of what was generated is printed (the benchmark prints its own tables instead). *)
-fun simple_word_enum_core { timer, report }
+(* The core of the command, parameterised by a timer and variant-constant path so the
+   benchmark command can reuse it. Each generation step is wrapped in `phase`; `report`
+   controls whether the human-readable summary of what was generated is printed (the
+   benchmark prints its own tables instead). *)
+fun simple_word_enum_core_with_path { timer, report, variant_const_path }
       (raw_filter, width, type_binding, urust_name, variant_specs) lthy =
   let
     val type_name = Binding.name_of type_binding
@@ -547,10 +926,18 @@ fun simple_word_enum_core { timer, report }
         (* The word type is built through the type-numeral syntax: there is no ML-level
            constructor for turning a width into the bit0/bit1/num1 tree. *)
         val wordT = Syntax.read_typ lthy (string_of_int width ^ " word")
-        val words = variant_specs |> map (fn (_, raw) =>
-          Syntax.parse_term lthy raw
-          |> Type.constraint wordT
-          |> Syntax.check_term lthy)
+        fun read_word (binding, raw) =
+          let
+            val word =
+              Syntax.parse_term lthy raw
+              |> Type.constraint wordT
+              |> Syntax.check_term lthy
+          in
+            if can HOLogic.dest_number word then word
+            else error ("simple_word_enum " ^ type_name ^ ": backing word for variant " ^
+              quote (Binding.name_of binding) ^ " must be a numeral, got " ^ quote raw)
+          end
+        val words = map read_word variant_specs
         val bindings = map fst variant_specs
         (* Syntactically equal values are rejected up front: the generated distinctness proof
            would fail on them, but with a goal that says nothing about the cause. Values that
@@ -576,8 +963,8 @@ fun simple_word_enum_core { timer, report }
 
     val (variant_consts, lthy) =
       phase timer "variant_consts" (fn () =>
-        define_variant_consts type_name absT variants_def (rep_defs, defs)
-          (bindings ~~ words) lthy)
+        define_variant_consts timer variant_const_path type_name absT variants_def
+          type_definition_thm (rep_defs, defs) (bindings ~~ words) lthy)
 
     val ((all_const, all_def, concrete_thm, distinct_thm, total_thm, variants_alt_thm), lthy) =
       phase timer "all" (fn () =>
@@ -618,6 +1005,10 @@ fun simple_word_enum_core { timer, report }
               all_distinct_name type_name, all_total_name type_name]]
          @ Case_For_Typedef.generated_summary type_name n)))
   in lthy end
+
+fun simple_word_enum_core { timer, report } args lthy =
+  simple_word_enum_core_with_path
+    { timer = timer, report = report, variant_const_path = Auto_Path } args lthy
 
 fun simple_word_enum_cmd (((((raw_filter, width), type_binding), urust_name), variant_specs))
       lthy =
@@ -782,7 +1173,7 @@ fun generate_word_conversion (info: Simple_Word_Enum.enum_info) lthy =
     fun define name rhs lthy =
       let
         val binding = Binding.name name
-        val ((_, (_, def_thm)), lthy) = Specification.definition
+        val ((_, (_, def_thm)), lthy) = Specification.definition {verbose = false}
           (SOME (binding, NONE, NoSyn)) [] []
           ((Binding.name (name ^ "_def"), []),
            Logic.mk_equals (Free (name, fastype_of rhs), rhs)) lthy
@@ -821,7 +1212,7 @@ fun generate_word_conversion (info: Simple_Word_Enum.enum_info) lthy =
     val (to_alt, lthy) = phase (to_name ^ "_alt") (fn () =>
       let
         val to_alt = Goal.prove lthy ["e"] [] alt_goal (fn { context = ctxt, ... } =>
-          simp_tac (ctxt addsimps [@{thm map_nth_find_index},
+          simp_tac (ctxt |> Simplifier.add_simps [@{thm map_nth_find_index},
                   (* the case rewrite chain, from setup_case_for_typedef *)
                   case_def, match_def, index_def,
                   (* fold T_variants away in favour of T_all, which all_total is about *)
@@ -852,7 +1243,7 @@ fun generate_word_conversion (info: Simple_Word_Enum.enum_info) lthy =
         val from_alt = Goal.prove lthy ["w"] [] from_alt_goal (fn { context = ctxt, ... } =>
           let
             val enum_defs = Named_Theorems.get ctxt defs
-            fun only thms = simp_tac (clear_simpset ctxt addsimps thms) 1
+            fun only thms = simp_tac (ctxt |> Simplifier.clear_simpset |> Simplifier.add_simps thms) 1
           in
             only ([from_def] @ enum_defs @ @{thms into_Some_None_snoc_map into_map[of Ok]})
             THEN only ([Thm.symmetric (Simpdata.mk_eq variants_def),
@@ -874,10 +1265,10 @@ fun generate_word_conversion (info: Simple_Word_Enum.enum_info) lthy =
     val (_, lthy) = phase (to_name ^ "_then_try_from") (fn () =>
       let
         val round = Goal.prove lthy ["e"] [] round_goal (fn { context = ctxt, ... } =>
-          simp_tac (ctxt addsimps [to_alt, from_alt]) 1
+          simp_tac (ctxt |> Simplifier.add_simps [to_alt, from_alt]) 1
           THEN (Method.insert_tac ctxt
                  [Thm.instantiate' [] [SOME (Thm.cterm_of ctxt e)] all_total] 1)
-          THEN clarsimp_tac (ctxt addsimps
+          THEN clarsimp_tac (ctxt |> Simplifier.add_simps
             (@{thms image_iff}
              @ [all_def, type_definition RS @{thm type_definition.Abs_inverse},
                 type_definition RS @{thm type_definition.Rep}])) 1)
@@ -1012,28 +1403,57 @@ The plugin filter is accepted in the same position as for \<^verbatim>\<open>sim
 \<^verbatim>\<open>simple_word_enum_benchmark (plugins del: word_conversion) (32) sizes: 10 100\<close> measures the
 command on its own.
 
-Output is a per-size phase breakdown followed by a table of totals with the per-variant cost,
-which is what shows whether a phase is linear or worse. Benchmarking is a measurement, so it
-forces timing on regardless of \<^verbatim>\<open>simple_word_enum_timing\<close>.\<close>
+The optional \<^verbatim>\<open>variant_consts:\<close> clause selects the implementation of the constructor-constant
+phase. Its values are \<^verbatim>\<open>auto\<close> (the default), \<^verbatim>\<open>global\<close>, \<^verbatim>\<open>lifting\<close>, and
+\<^verbatim>\<open>both\<close>. At global theory level, \<^verbatim>\<open>auto\<close> selects the batched global path;
+\<^verbatim>\<open>lifting\<close> forces the general \<^ML>\<open>Lifting_Def.add_lift_def\<close> path used in local targets.
+\<^verbatim>\<open>global\<close> requires a global theory target. \<^verbatim>\<open>both\<close> runs both paths independently from the
+same starting theory, for example:
+
+\<^verbatim>\<open>simple_word_enum_benchmark (32) variant_consts: both sizes: 128 256 512\<close>
+
+Output is a per-size phase breakdown followed by a table of totals, per-variant cost,
+\<^verbatim>\<open>variants\<close>, \<^verbatim>\<open>variant_consts\<close>, and \<^verbatim>\<open>case_setup\<close>, together with the slowest phase.
+Nested entries under \<^verbatim>\<open>variant_consts\<close> divide that phase into membership, respectfulness,
+definitions, theorem generation, code registration, and fact registration. This shows which
+parts are linear or worse. Benchmarking is a measurement, so it forces timing on regardless of
+\<^verbatim>\<open>simple_word_enum_timing\<close>.\<close>
 
 ML \<open>
 local
 
 fun time_to_ms t = Time.toMilliseconds (#elapsed t)
 
+fun format_elapsed t =
+  let val ms = time_to_ms t
+  in
+    if ms < 1000 then string_of_int ms ^ "ms"
+    else Real.fmt (StringCvt.FIX (SOME 3)) (Real.fromInt ms / 1000.0) ^ "s"
+  end
+
 (* Right-align in a fixed column, so the table lines up. *)
 fun pad w s = if size s >= w then s else replicate_string (w - size s) " " ^ s
 
+fun path_name Simple_Word_Enum.Global_Path = "global"
+  | path_name Simple_Word_Enum.Lifting_Path = "lifting"
+  | path_name Simple_Word_Enum.Auto_Path = "auto"
+
 (* One synthetic enum of `n` variants: values 0 .. n-1 are distinct in any word type wide
-   enough to hold them, which the width check below enforces. *)
-fun bench_spec width n =
+   enough to hold them, which the width check below enforces. Equal-length path tags keep the
+   namespace names directly comparable while making incidental output distinguishable. *)
+fun path_tag Simple_Word_Enum.Global_Path = "global"
+  | path_tag Simple_Word_Enum.Lifting_Path = "lifted"
+  | path_tag Simple_Word_Enum.Auto_Path = "auto__"
+
+fun bench_spec path width n =
   let
-    val base = "bench_" ^ string_of_int width ^ "_" ^ string_of_int n
+    val base =
+      "bench_" ^ path_tag path ^ "_" ^ string_of_int width ^ "_" ^ string_of_int n
     val variants = map (fn i =>
       (Binding.name (base ^ "_V" ^ string_of_int i), string_of_int i)) (0 upto n - 1)
   in (Binding.name base, variants) end
 
-fun benchmark_cmd ((raw_filter, width), sizes) lthy =
+fun benchmark_cmd (((raw_filter, width), requested_paths), sizes) lthy =
   let
     val _ = if null sizes then error "simple_word_enum_benchmark: no sizes given" else ()
     val _ = case filter (fn n => n < 1) sizes of
@@ -1047,47 +1467,71 @@ fun benchmark_cmd ((raw_filter, width), sizes) lthy =
       | bad => error ("simple_word_enum_benchmark: " ^ string_of_int width ^
           " word cannot hold " ^ commas (map string_of_int bad) ^ " distinct values")
 
+    (* Resolve auto once, against the benchmark's starting target. An explicitly requested
+       global path still goes through the core's guard, which gives a useful error in a
+       locale instead of silently measuring a different implementation. *)
+    fun resolve_path Simple_Word_Enum.Auto_Path =
+          if Named_Target.is_theory lthy
+          then Simple_Word_Enum.Global_Path
+          else Simple_Word_Enum.Lifting_Path
+      | resolve_path path = path
+    val paths = map resolve_path requested_paths
+
     (* Each size is declared into --- and then discarded from --- the *same* starting context:
        we keep the timer and throw the resulting local_theory away. That leaves no trace of the
        throwaway enums (so sizes may repeat, here and across invocations, and nothing pollutes
        the enclosing theory), and it also keeps the measurements comparable, since every size
        is measured against an identical context rather than one already carrying the previous
-       sizes' constants. One live timer per size keeps their breakdowns separate. *)
-    fun run_size n =
+       sizes' constants. One live timer per path-and-size run keeps their breakdowns separate. *)
+    fun run_size path n =
       let
         val timer = Simple_Word_Enum.new_timer true
-        val (type_binding, variants) = bench_spec width n
+        val (type_binding, variants) = bench_spec path width n
         (* No uRust name: the benchmark enums are throwaway, and a notation registration
            would be a global side effect surviving the discarded local theory. *)
-        val _ = Simple_Word_Enum.simple_word_enum_core
-          { timer = timer, report = false }
+        val _ = Simple_Word_Enum.simple_word_enum_core_with_path
+          { timer = timer, report = false, variant_const_path = path }
           (raw_filter, width, type_binding, NONE, variants) lthy
-      in (n, timer) end
-    val results = map run_size sizes
+      in (path, n, timer) end
+    val results = maps (fn n => map (fn path => run_size path n) paths) sizes
 
     (* Per-size breakdown, then a totals table. The per-variant column is the interesting
        one: flat means linear in the variant count, growing means worse than linear. *)
-    val breakdowns = map (fn (n, timer) =>
+    val breakdowns = map (fn (path, n, timer) =>
       Simple_Word_Enum.format_timer_report
-        (string_of_int n ^ " variants (" ^ Timing.message (Simple_Word_Enum.timer_total timer)
-         ^ " total):") timer) results
-    val header = pad 8 "variants" ^ pad 12 "total (ms)" ^ pad 14 "per variant" ^
+        (path_name path ^ ", " ^ string_of_int n ^ " variants (" ^
+         Timing.message (Simple_Word_Enum.timer_total timer) ^ " total):") timer) results
+    val header = pad 9 "path" ^ pad 9 "variants" ^ pad 12 "total" ^ pad 14 "per variant" ^
+      pad 12 "variants" ^ pad 17 "variant_consts" ^ pad 14 "case_setup" ^
       "   slowest phase"
-    fun row (n, timer) =
+    fun top_phase name timer =
+      (case get_first (fn (d, phase_name, t) =>
+          if d = 0 andalso phase_name = name then SOME t else NONE)
+          (Simple_Word_Enum.timer_entries timer) of
+        SOME t => format_elapsed t
+      | NONE => "-")
+    fun row (path, n, timer) =
       let
-        val total = time_to_ms (Simple_Word_Enum.timer_total timer)
+        val total_timing = Simple_Word_Enum.timer_total timer
+        val total = time_to_ms total_timing
         val per = Real.fmt (StringCvt.FIX (SOME 2))
-          (Real.fromInt total / Real.fromInt n)
+          (Real.fromInt total / Real.fromInt n) ^ "ms"
         val slowest = Simple_Word_Enum.timer_entries timer
           |> filter (fn (d, _, _) => d = 0)
           |> sort (fn ((_, _, a), (_, _, b)) => Time.compare (#elapsed b, #elapsed a))
           |> (fn [] => "-" | (_, name, t) :: _ => name ^ " (" ^
-                string_of_int (time_to_ms t) ^ "ms)")
-      in pad 8 (string_of_int n) ^ pad 12 (string_of_int total) ^ pad 14 per ^
-         "   " ^ slowest end
+                format_elapsed t ^ ")")
+      in
+        pad 9 (path_name path) ^ pad 9 (string_of_int n) ^
+        pad 12 (format_elapsed total_timing) ^ pad 14 per ^
+        pad 12 (top_phase "variants" timer) ^
+        pad 17 (top_phase "variant_consts" timer) ^
+        pad 14 (top_phase "case_setup" timer) ^
+        "   " ^ slowest
+      end
     val _ = writeln (cat_lines
-      ("simple_word_enum_benchmark (" ^ string_of_int width ^ " word), sizes " ^
-         commas (map string_of_int sizes) ^ ":"
+      ("simple_word_enum_benchmark (" ^ string_of_int width ^ " word), variant_consts " ^
+         commas (map path_name paths) ^ ", sizes " ^ commas (map string_of_int sizes) ^ ":"
        :: breakdowns
        @ ["", header] @ map row results))
   in lthy end
@@ -1102,6 +1546,14 @@ val _ =
          (Parse.$$$ "(" |-- Plugin_Name.parse_filter --| Parse.$$$ ")"))
        (K Plugin_Name.default_filter) --
       (Parse.$$$ "(" |-- Parse.nat --| Parse.$$$ ")") --
+      Scan.optional
+        (Parse.reserved "variant_consts" |-- Parse.$$$ ":" |--
+          ((Parse.reserved "auto" >> K [Simple_Word_Enum.Auto_Path]) ||
+           (Parse.reserved "global" >> K [Simple_Word_Enum.Global_Path]) ||
+           (Parse.reserved "lifting" >> K [Simple_Word_Enum.Lifting_Path]) ||
+           (Parse.reserved "both" >> K
+             [Simple_Word_Enum.Global_Path, Simple_Word_Enum.Lifting_Path])))
+        [Simple_Word_Enum.Auto_Path] --
       (Parse.reserved "sizes" |-- Parse.$$$ ":" |-- Scan.repeat1 Parse.nat)
      >> benchmark_cmd)
 
@@ -1112,15 +1564,12 @@ text\<open>To track how the cost grows with the variant count, \<^verbatim>\<ope
 one throwaway enum per size, times it, and discards it. Kept small here so the theory stays
 quick to check --- raise the sizes when actually investigating a regression.
 
-The interesting column is the per-variant cost: it should stay roughly flat. It was \<^emph>\<open>not\<close> flat
-when this was written --- 31.5ms/variant at 20 rising to 85ms at 120 --- which is how the
-quadratic behaviour in the original \<^verbatim>\<open>to_uN_pure_alt\<close> tactic was found; that proof is now
-uniform rather than by cases, and costs ~9ms at 64 variants. What dominates instead is
-\<^verbatim>\<open>variants\<close> (the \<^verbatim>\<open>distinct\<close> proof, whose goal is quadratic in the variant count) together with
-\<^verbatim>\<open>variant_consts\<close> (one \<^verbatim>\<open>lift_definition\<close> per variant). Around 25ms/variant through 64, rising
-past that: 33ms at 128 and 49ms at 256.\<close>
+The \<^verbatim>\<open>variants\<close> phase evaluates merge sort followed by an adjacent-duplicate scan,
+so its executable check takes \<^verbatim>\<open>O(n log n)\<close> time. At larger sizes the complete command is
+also affected by \<^verbatim>\<open>variant_consts\<close> (the constructor definitions and their lifting facts) and
+\<^verbatim>\<open>case_setup\<close>.\<close>
 
-simple_word_enum_benchmark (32) sizes: 4 16 32 64 (* 128 should take about 2s*)
+simple_word_enum_benchmark (32) variant_consts: both sizes: 4 16 32 64
 
 subsection\<open>The \<^verbatim>\<open>generate_debug\<close> plugin\<close>
 
@@ -1193,7 +1642,7 @@ fun generate_generate_debug (info: Simple_Word_Enum.enum_info) lthy =
           thy
           |> Class.instantiation ([tyco], [], \<^sort>\<open>generate_debug\<close>)
           |> (fn ilthy =>
-                Specification.definition NONE [] []
+                Specification.definition {verbose = false} NONE [] []
                   ((Binding.concealed (Binding.name (def_name ^ "_raw_def")), []),
                    Syntax.check_term ilthy raw_eq) ilthy
                 |> apfst (snd o snd))
@@ -1329,7 +1778,7 @@ fun mk_variant_eq_simproc absT type_name (info: Simple_Word_Enum.enum_info) =
                    (fn { context = c, ... } =>
                       resolve_tac c @{thms notI} 1
                       THEN dresolve_tac c [arg_cong_index c] 1
-                      THEN asm_full_simp_tac (clear_simpset c addsimps
+                      THEN asm_full_simp_tac (c |> Simplifier.clear_simpset |> Simplifier.add_simps
                         (idx_thms @ @{thms eq_numeral_simps rel_simps simp_thms})) 1)
                in SOME (neq RS @{thm Eq_FalseI}) end
          | _ => NONE)
@@ -1486,7 +1935,7 @@ fun generate_equal_instance (info: Simple_Word_Enum.enum_info) lthy =
           thy
           |> Class.instantiation ([tyco], [], \<^sort>\<open>equal\<close>)
           |> (fn ilthy =>
-                Specification.definition NONE [] []
+                Specification.definition {verbose = false} NONE [] []
                   ((Binding.concealed (Binding.name (def_name ^ "_raw_def")), []),
                    Syntax.check_term ilthy raw_eq) ilthy
                 |> apfst (snd o snd))
@@ -1496,7 +1945,7 @@ fun generate_equal_instance (info: Simple_Word_Enum.enum_info) lthy =
                      Rep_T_inject, which the typedef provides. *)
                   (fn ctxt => fn def_thm =>
                      Class.intro_classes_tac ctxt []
-                     THEN ALLGOALS (simp_tac (clear_simpset ctxt addsimps
+                     THEN ALLGOALS (simp_tac (ctxt |> Simplifier.clear_simpset |> Simplifier.add_simps
                        [def_thm, type_definition RS @{thm type_definition.Rep_inject}])))
                   def_thm)) lthy
       in

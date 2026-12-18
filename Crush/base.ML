@@ -370,7 +370,10 @@ struct
     ALLGOALS oo check_bad_schematic_equality_tac'
 
   fun is_unifiable_pair ctx t0 t1 =
-    let val matches = Unify.unifiers (Context.Proof ctx, Envir.empty 0, [(t0,t1)]) in
+    let
+      val maxidx = fold (Integer.max o Term.maxidx_of_term) [t0, t1] (~1)
+      val matches = Unify.unifiers (Context.Proof ctx, Envir.empty maxidx, [(t0, t1)])
+    in
       Seq.pull matches |> Option.isSome
     end
 
@@ -399,8 +402,8 @@ struct
     CHANGED_PROP o REPEAT_ALL_NEW (ematch_tac ctxt thms)
 
   fun reset_ctxt congs thms =
-       clear_simpset
-    #> (fn ctxt => ctxt addsimps thms)
+       Simplifier.clear_simpset
+    #> Simplifier.add_simps thms
     #> fold Raw_Simplifier.add_cong congs
 
   val safe_simp_only_tac' : Proof.context -> thm list -> thm list -> int -> tactic = 
