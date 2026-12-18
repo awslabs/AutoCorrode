@@ -2032,13 +2032,13 @@ def find_isabelle(isabelle_path=None):
     """Find Isabelle installation. Raises unittest.SkipTest if not found.
 
     When `isabelle_path` is given, it is validated via
-    repl.find_isabelle_installation (which accepts either the binary
+    repl_srv.find_isabelle_installation (which accepts either the binary
     path or the Isabelle home directory). Otherwise falls back to that
     function's platform-specific default search.
     """
     sys.path.insert(0, IR_DIR)
     try:
-        from repl import find_isabelle_installation
+        from repl_srv import find_isabelle_installation
         return find_isabelle_installation(isabelle_path)
     except (ImportError, RuntimeError) as e:
         raise unittest.SkipTest(f"Isabelle not found: {e}")
