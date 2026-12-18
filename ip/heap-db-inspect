@@ -15,6 +15,7 @@ Sections (default: -baES):
   -d, --documents        Documents (PDFs)
   -c, --checksums        Sources shasum (rebuild-check digests)
   -T, --timings          Slowest commands and per-file timing
+  -F, --fine-timings     Fine-grained PIDE timing reports
   -M, --ml-stats         ML runtime statistics summary (peak heap, GC, workers)
   -A, --all              Everything
 
@@ -22,13 +23,31 @@ Filters:
   --theory NAME          Restrict exports to a specific theory
   --grep PATTERN         Filter source/export names by regex
   --top N                Number of entries for timing lists (default: 15)
+  --timing-range SPEC    Sum commands starting in FILE:START-END
+  --annotate-source SPEC Show source commands, timings, and inferred depths
+
+Fine-grained timing:
+  --fine-view VIEW       aggregate (default) or calls
+  --fine-group-by SCOPE  global (default), theory, proof, or command
+  --fine-method REGEX    Restrict invocation labels
+  --fine-sample REGEX    Restrict sample labels
+  --format FORMAT        text (default) or json
 """
 
 import argparse
+import glob
+import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
+
+from fine_timing import (
+    DecodeResult, _snapshot_extent, aggregate_invocations, aggregate_to_json,
+    extract_reports, percentile_upper_bound,
+)
+from isar_source import THY_GOALS, collect_keyword_kinds, infer_commands
 
 # Import shared utilities from ir/heap_info.py
 _ir_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ir")
@@ -37,6 +56,7 @@ from heap_info import (
     isabelle_getenv, resolve_path, file_sha1, is_system_source,
     decompress_blob, parse_yxml_records, decode_yxml_props, fmt_time,
     SourceChecker, file_lines, offset_to_line,
+    BlobDecodeError, ZstdDecoderUnavailable, ZstdDecodeError,
     _isabelle_env_cache,
 )
 
@@ -68,6 +88,15 @@ def bar(n, max_n):
 def section(title):
     print(f"\n{BOLD}{title}{RESET}")
     print(f"{'─' * 60}")
+
+
+def blob_decode_error(kind, error):
+    if isinstance(error, ZstdDecoderUnavailable):
+        return (
+            f"install Python 'zstandard' or the 'zstd' command "
+            f"to decode {kind}"
+        )
+    return f"could not decode {kind}: {error}"
 
 
 def show_build(conn, session):
@@ -313,18 +342,384 @@ def show_documents(conn, session):
         print(f"  {BOLD}{name}{RESET}  {DIM}{', '.join(parts)}{RESET}")
 
 
-def show_timings(conn, session, top_n, theory=None, checker=None, with_system=False):
+def read_command_timings(conn, session):
     blob = conn.execute(
         "SELECT command_timings FROM isabelle_session_info WHERE session_name=?",
         (session,)).fetchone()
     if not blob or not blob[0]:
-        return
+        return []
 
     text = decompress_blob(blob[0])
-    if text is None:
-        print(f"\n  {YELLOW}Install 'zstandard' to decode command timings{RESET}")
+    return parse_yxml_records(text)
+
+
+def elapsed_value(record):
+    try:
+        return float(record.get("elapsed", "0"))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def parse_source_spec(spec, require_range=False):
+    match = re.match(r"^(.*):(\d+)(?:-(\d+))?$", spec)
+    if match:
+        source = match.group(1)
+        start = int(match.group(2))
+        stop = int(match.group(3) or match.group(2))
+        if not source or start < 1 or stop < start:
+            raise ValueError(f"Invalid source range: {spec}")
+        return source, start, stop
+    if require_range:
+        raise ValueError(
+            f"Expected FILE:START-END, got '{spec}'")
+    return spec, None, None
+
+
+def common_path_suffix(left, right):
+    left_parts = left.replace("\\", "/").rstrip("/").split("/")
+    right_parts = right.replace("\\", "/").rstrip("/").split("/")
+    score = 0
+    for a, b in zip(reversed(left_parts), reversed(right_parts)):
+        if a != b:
+            break
+        score += 1
+    return score
+
+
+def select_source(checker, query):
+    """Resolve a user file to one stored source name and verified local file."""
+    source_rows = dict(checker.rows)
+    query_path = os.path.abspath(os.path.expanduser(query))
+    query_is_file = os.path.isfile(query_path)
+
+    if query in source_rows:
+        matched = [query]
+    elif query_is_file:
+        basename = os.path.basename(query_path)
+        scored = []
+        for name in source_rows:
+            if os.path.basename(name) != basename:
+                continue
+            resolved = resolve_path(name, checker._isabelle_bin)
+            if resolved and os.path.abspath(resolved) == query_path:
+                score = 1000000
+            else:
+                score = common_path_suffix(name, query_path)
+            scored.append((score, name))
+        if not scored:
+            matched = []
+        else:
+            best = max(score for score, _ in scored)
+            matched = [name for score, name in scored if score == best]
+    else:
+        normalized = query.replace("\\", "/").lstrip("./")
+        matched = [
+            name for name in source_rows
+            if name == query or name.endswith("/" + normalized)]
+        if not matched:
+            matched = [
+                name for name in source_rows
+                if os.path.basename(name) == os.path.basename(normalized)]
+
+    if not matched:
+        raise ValueError(f"No timed source matches '{query}'")
+    if len(matched) > 1:
+        choices = "\n".join(f"    {name}" for name in sorted(matched))
+        raise ValueError(
+            f"Source '{query}' is ambiguous; use a longer path:\n{choices}")
+
+    stored = matched[0]
+    local_path = query_path if query_is_file else resolve_path(
+        stored, checker._isabelle_bin)
+    if not local_path or not os.path.isfile(local_path):
+        raise ValueError(
+            f"Source '{stored}' cannot be resolved locally; pass its current "
+            "filesystem path and set any referenced Isabelle environment variables")
+
+    expected = source_rows.get(stored)
+    actual = file_sha1(local_path)
+    if expected and actual != expected:
+        raise ValueError(
+            f"Source '{local_path}' does not match the digest stored in the heap")
+    return stored, os.path.abspath(local_path)
+
+
+def aggregate_timing_records(records):
+    timings = {}
+    for record in records:
+        file = record.get("file", "")
+        offset = record.get("offset", "")
+        name = record.get("name", "")
+        try:
+            key = (file, int(offset), name)
+        except (TypeError, ValueError):
+            continue
+        timings[key] = timings.get(key, 0.0) + elapsed_value(record)
+    return timings
+
+
+def show_timing_range(records, checker, spec):
+    query, start, stop = parse_source_spec(spec, require_range=True)
+    stored, local_path = select_source(checker, query)
+    timings = aggregate_timing_records(records)
+    selected = []
+    for (file, offset, name), elapsed in timings.items():
+        if file != stored:
+            continue
+        line = offset_to_line(local_path, offset)
+        if line is not None and start <= line <= stop:
+            selected.append((offset, line, name, elapsed))
+    selected.sort()
+
+    total = sum(item[3] for item in selected)
+    section("Timing Range")
+    print(f"  File:              {stored}")
+    print(f"  Local source:      {DIM}{local_path}{RESET}")
+    print(f"  Lines:             {start}-{stop} (command start positions)")
+    print(f"  Recorded commands: {BOLD}{len(selected)}{RESET}")
+    print(f"  Recorded elapsed:  {BOLD}{fmt_time(str(total))}{RESET}")
+
+    if selected:
+        print(f"\n  {BOLD}Commands:{RESET}\n")
+        for _, line, name, elapsed in selected:
+            print(f"    {line:6d}  {elapsed:8.3f}s  {name}")
+    else:
+        print(f"\n  {DIM}(no recorded command timings in this range){RESET}")
+
+
+def find_isabelle_tool(requested):
+    if os.path.isfile(requested):
+        return os.path.abspath(requested)
+    found = shutil.which(requested)
+    if found:
+        return found
+    applications = sorted(
+        glob.glob("/Applications/Isabelle*.app/bin/isabelle"), reverse=True)
+    return applications[0] if applications else requested
+
+
+def find_session_directory(local_path, session):
+    candidates = []
+    for start in (os.path.dirname(local_path), os.getcwd()):
+        path = os.path.abspath(start)
+        while path not in candidates:
+            candidates.append(path)
+            parent = os.path.dirname(path)
+            if parent == path:
+                break
+            path = parent
+    pattern = re.compile(
+        r"(?m)^\s*session\s+(?:\"" + re.escape(session) +
+        r"\"|" + re.escape(session) + r")\s*=")
+    session_directory = None
+    for directory in candidates:
+        root = os.path.join(directory, "ROOT")
+        try:
+            with open(root, "r", errors="replace") as stream:
+                if pattern.search(stream.read()):
+                    session_directory = directory
+                    break
+        except OSError:
+            pass
+    if session_directory is None:
+        return os.getcwd()
+
+    # A ROOT may refer to parent sessions registered by an enclosing ROOTS.
+    # Pass that registry directory to Isabelle so sibling dependencies are known.
+    directory = session_directory
+    while True:
+        if os.path.isfile(os.path.join(directory, "ROOTS")):
+            return directory
+        parent = os.path.dirname(directory)
+        if parent == directory:
+            return session_directory
+        directory = parent
+
+
+def normalize_isabelle_home(isabelle_home):
+    """Accept legacy configurations that point ISABELLE_HOME at bin."""
+    normalized = os.path.normpath(isabelle_home)
+    if os.path.basename(normalized) == "bin":
+        return os.path.dirname(normalized)
+    return normalized
+
+
+def source_keyword_roots(local_path, session, isabelle):
+    """Source trees whose theory headers define the active command keywords."""
+    roots = []
+    project_base = os.environ.get("ISABELLE_PROJECT_BASE")
+    if project_base:
+        roots.append(project_base)
+    roots.append(find_session_directory(local_path, session))
+    isabelle_home = isabelle_getenv(
+        "ISABELLE_HOME", find_isabelle_tool(isabelle))
+    if isabelle_home:
+        isabelle_home = normalize_isabelle_home(isabelle_home)
+        roots.append(os.path.join(isabelle_home, "src"))
+    return roots
+
+
+def analyze_source(local_path, records, stored_file, keyword_kinds):
+    with open(local_path, "r", errors="replace") as stream:
+        source = stream.read()
+    timings = aggregate_timing_records(records)
+    timed_commands = {
+        (offset, name) for (file, offset, name) in timings if file == stored_file
+    }
+    theory, commands = infer_commands(source, keyword_kinds, timed_commands)
+    command_times = [
+        timings.get((stored_file, command["offset"], command["name"]), 0.0)
+        for command in commands]
+    return source, theory, commands, command_times
+
+
+def inclusive_scope_totals(commands, command_times):
+    """Map scope-opening command indexes to inclusive recorded elapsed time."""
+    opened_at = {}
+    stack = []
+    for index, command in enumerate(commands):
+        elapsed = command_times[index]
+        for scope in stack:
+            scope["elapsed"] += elapsed
+
+        pre_depth = command["pre_depth"]
+        post_depth = command["post_depth"]
+        if post_depth > pre_depth:
+            for _ in range(post_depth - pre_depth):
+                scope = {"elapsed": elapsed}
+                stack.append(scope)
+                opened_at.setdefault(index, []).append(scope)
+        elif post_depth < pre_depth:
+            del stack[post_depth:]
+    return opened_at
+
+
+def top_level_proof_totals(commands, command_times):
+    """Inclusive recorded timing for each top-level theory-goal scope."""
+    proofs = []
+    active = None
+    for index, command in enumerate(commands):
+        if (active is None and command["pre_depth"] == 0 and
+                command.get("category") in THY_GOALS):
+            active = {"start": index, "elapsed": 0.0}
+        if active is not None:
+            active["elapsed"] += command_times[index]
+            if command["post_depth"] == 0:
+                proofs.append(active)
+                active = None
+    if active is not None:
+        proofs.append(active)
+    return proofs
+
+
+def command_source_text(source, command):
+    return source[command["source_start"]:command["source_stop"]].rstrip()
+
+
+def proof_timing_rows(records, checker, session, isabelle):
+    """Return proof timing rows and source files that could not be inspected."""
+    records_by_file = {}
+    for record in records:
+        stored = record.get("file", "")
+        if stored:
+            records_by_file.setdefault(stored, []).append(record)
+
+    source_rows = dict(checker.rows)
+    keyword_kinds = None
+    result = []
+    unavailable = set()
+    for stored, file_records in records_by_file.items():
+        digest = source_rows.get(stored)
+        if digest is None:
+            unavailable.add(stored)
+            continue
+        local_path, matches = checker.check(stored, digest)
+        if not local_path or matches is not True:
+            unavailable.add(stored)
+            continue
+        if keyword_kinds is None:
+            keyword_kinds = collect_keyword_kinds(
+                source_keyword_roots(local_path, session, isabelle))
+        try:
+            source, _, commands, command_times = analyze_source(
+                local_path, file_records, stored, keyword_kinds)
+        except OSError:
+            unavailable.add(stored)
+            continue
+        for proof in top_level_proof_totals(commands, command_times):
+            if proof["elapsed"] <= 0.0:
+                continue
+            command = commands[proof["start"]]
+            text = command_source_text(source, command)
+            first_line = (text.splitlines() or [command["name"]])[0].strip()
+            label = first_line[:77] + "..." if len(first_line) > 80 else first_line
+            result.append({
+                "elapsed": proof["elapsed"],
+                "file": stored,
+                "line": offset_to_line(local_path, command["offset"]),
+                "label": label,
+            })
+    result.sort(key=lambda row: -row["elapsed"])
+    return result, unavailable
+
+
+def show_annotated_source(session, records, checker, spec, isabelle):
+    query, start, stop = parse_source_spec(spec)
+    stored, local_path = select_source(checker, query)
+    keyword_kinds = collect_keyword_kinds(
+        source_keyword_roots(local_path, session, isabelle))
+    source, theory, commands, command_times = analyze_source(
+        local_path, records, stored, keyword_kinds)
+
+    section("Time-Annotated Source")
+    print(f"  File:         {stored}")
+    print(f"  Local source: {DIM}{local_path}{RESET}")
+    if not commands:
+        print(
+            f"\n  {YELLOW}No source commands could be identified.{RESET}")
         return
-    records = parse_yxml_records(text)
+    print(f"  Theory:       {theory}")
+    print(f"  Depths:       keyword-inferred (session heap not loaded)")
+    if start is not None:
+        print(f"  Lines:        {start}-{stop}")
+
+    scopes = inclusive_scope_totals(commands, command_times)
+
+    print(
+        f"\n  {BOLD} elapsed   depth   inclusive    line  source{RESET}")
+    print(f"  {'-' * 76}")
+    for index, command in enumerate(commands):
+        line = offset_to_line(local_path, command["offset"])
+        if start is not None and (line is None or not start <= line <= stop):
+            continue
+        command_source = command_source_text(source, command)
+        source_lines = command_source.splitlines() or [command["name"]]
+        elapsed = command_times[index]
+        elapsed_text = f"{elapsed:8.3f}s" if elapsed else "       - "
+        depth_text = (
+            f"{command['pre_depth']:2d}->{command['post_depth']:<2d}")
+        opened = scopes.get(index, [])
+        scope_text = ",".join(
+            f"{scope['elapsed']:.3f}s" if scope["elapsed"] else "-"
+            for scope in opened)
+        scope_text = f"Σ {scope_text}" if scope_text else ""
+        print(
+            f"  {elapsed_text}  {depth_text:7s} {scope_text:12s} "
+            f"{line or 0:6d}  {source_lines[0]}")
+        continuation_indent = " " * 43
+        for continuation in source_lines[1:]:
+            print(f"{continuation_indent}{continuation}")
+
+    print(
+        f"\n  {DIM}'-' means no timing was stored for that command; "
+        f"scope totals sum recorded command timings inclusively. Depths are "
+        f"inferred from command keyword kinds.{RESET}")
+
+
+def show_timings(conn, session, top_n, theory=None, checker=None,
+                 with_system=False, records=None, isabelle="isabelle"):
+    if records is None:
+        records = read_command_timings(conn, session)
     if not records:
         return
 
@@ -406,6 +801,469 @@ def show_timings(conn, session, top_n, theory=None, checker=None, with_system=Fa
         pct = 100 * t / total_time if total_time else 0
         print(f"    {t:6.1f}s {pct:4.1f}%  {bar(t, max_ft)}  {DIM}{f}{RESET}")
 
+    if checker:
+        proof_rows, unavailable = proof_timing_rows(
+            records, checker, session, isabelle)
+        if proof_rows:
+            scoped_total = sum(row["elapsed"] for row in proof_rows)
+            print(
+                f"\n  {BOLD}Time per proof (top {top_n}, recorded scoped "
+                f"total {fmt_time(str(scoped_total))}):{RESET}\n")
+            max_pt = proof_rows[0]["elapsed"]
+            for row in proof_rows[:top_n]:
+                elapsed = row["elapsed"]
+                pct = 100 * elapsed / scoped_total if scoped_total else 0
+                f_short = row["file"]
+                for prefix in ("$ISABELLE_PROJECT_BASE/", "~~/src/"):
+                    f_short = f_short.replace(prefix, "")
+                location = (
+                    f"{f_short}:{row['line']}"
+                    if row["line"] is not None else f_short)
+                print(
+                    f"    {elapsed:6.1f}s {pct:4.1f}%  "
+                    f"{bar(elapsed, max_pt)}  {DIM}{location}{RESET}  "
+                    f"{row['label']}")
+        if unavailable:
+            elapsed_by_file = {}
+            for record in records:
+                stored = record.get("file", "")
+                if stored in unavailable:
+                    elapsed_by_file[stored] = (
+                        elapsed_by_file.get(stored, 0.0) + float(record["elapsed"]))
+            hidden = sum(elapsed_by_file.values())
+            hidden_pct = 100 * hidden / total_time if total_time else 0
+            print(
+                f"\n  {DIM}(proof aggregation unavailable for "
+                f"{len(unavailable)} source file(s), "
+                f"{fmt_time(str(hidden))} = {hidden_pct:.1f}% of recorded time; "
+                f"pass --check to see why){RESET}")
+            for stored in sorted(
+                    unavailable, key=lambda f: -elapsed_by_file.get(f, 0.0)):
+                short = stored
+                for prefix in ("$ISABELLE_PROJECT_BASE/", "~~/src/"):
+                    short = short.replace(prefix, "")
+                print(
+                    f"    {elapsed_by_file.get(stored, 0.0):6.1f}s  "
+                    f"{DIM}{short}{RESET}")
+
+
+def read_fine_timing_reports(conn, session, theory=None):
+    query = (
+        "SELECT theory_name, name, body FROM isabelle_exports "
+        "WHERE session_name=? AND name LIKE 'PIDE/markup%'")
+    parameters = [session]
+    if theory:
+        query += " AND theory_name=?"
+        parameters.append(theory)
+    query += " ORDER BY theory_name, name"
+
+    result = DecodeResult()
+    seen = set()
+    superseded = {}
+    for theory_name, export_name, blob in conn.execute(query, parameters):
+        try:
+            text = decompress_blob(blob)
+        except ZstdDecoderUnavailable:
+            raise
+        except ZstdDecodeError as error:
+            result.decode_failures.append(
+                f"{theory_name}:{export_name}: {error}"
+            )
+            continue
+        decoded = extract_reports(text, theory_name, export_name)
+        result.malformed += decoded.malformed
+        result.unsupported += decoded.unsupported
+        result.duplicates += decoded.duplicates
+        result.superseded += decoded.superseded
+        for invocation in decoded.invocations:
+            key = (
+                invocation.theory, invocation.invocation, invocation.method,
+                invocation.success, invocation.command_offset,
+                (
+                    (
+                        invocation.timing.elapsed_us,
+                        invocation.timing.cpu_us,
+                        invocation.timing.gc_us,
+                    )
+                    if invocation.timing is not None
+                    else (-1, -1, -1)
+                ),
+                tuple(
+                    (sample.name, sample.success, sample.aggregate.count,
+                     sample.aggregate.timing.elapsed_us,
+                     sample.aggregate.timing.cpu_us,
+                     sample.aggregate.timing.gc_us,
+                     sample.aggregate.min_elapsed_us,
+                     sample.aggregate.max_elapsed_us,
+                     tuple(sorted(sample.aggregate.histogram.items())))
+                    for sample in invocation.samples
+                ),
+            )
+            if key in seen:
+                result.duplicates += 1
+                continue
+            seen.add(key)
+            # Snapshots of one invocation also cross export boundaries; keep
+            # the largest, as extract_reports does within a single export.
+            identity = (
+                invocation.theory, invocation.invocation, invocation.method,
+                invocation.command_offset,
+            )
+            previous_index = superseded.get(identity)
+            if previous_index is None:
+                superseded[identity] = len(result.invocations)
+                result.invocations.append(invocation)
+            elif _snapshot_extent(invocation) > _snapshot_extent(
+                    result.invocations[previous_index]):
+                result.invocations[previous_index] = invocation
+                result.superseded += 1
+            else:
+                result.superseded += 1
+    return result
+
+
+def _theory_source(checker, theory):
+    suffix = theory.replace(".", "/") + ".thy"
+    matches = [
+        (name, digest) for name, digest in checker.rows
+        if name.replace("\\", "/").endswith("/" + suffix)
+        or name.replace("\\", "/") == suffix
+    ]
+    return matches[0] if len(matches) == 1 else (None, None)
+
+
+def _proof_labels(source, commands):
+    labels = {}
+    active = None
+    for command in commands:
+        if (active is None and command["pre_depth"] == 0 and
+                command.get("category") in THY_GOALS):
+            text = command_source_text(source, command)
+            active = (text.splitlines() or [command["name"]])[0].strip()
+            if len(active) > 100:
+                active = active[:97] + "..."
+        if active is not None:
+            labels[command["offset"]] = active
+            if command["post_depth"] == 0:
+                active = None
+    return labels
+
+
+def annotate_fine_timing_locations(
+        invocations, checker, session, isabelle, need_proofs=False):
+    by_theory = {}
+    for invocation in invocations:
+        by_theory.setdefault(invocation.theory, []).append(invocation)
+
+    unavailable = set()
+    keyword_kinds = None
+    for theory, theory_invocations in by_theory.items():
+        stored, digest = _theory_source(checker, theory)
+        if stored is None:
+            unavailable.add(theory)
+            continue
+        local_path, matches = checker.check(stored, digest)
+        if not local_path or matches is not True:
+            unavailable.add(theory)
+            continue
+        for invocation in theory_invocations:
+            invocation.source_file = stored
+            if invocation.command_offset is not None:
+                invocation.line = checker.get_line(
+                    stored, invocation.command_offset)
+        if not need_proofs:
+            continue
+        if keyword_kinds is None:
+            keyword_kinds = collect_keyword_kinds(
+                source_keyword_roots(local_path, session, isabelle))
+        try:
+            with open(local_path, "r", errors="replace") as stream:
+                source = stream.read()
+        except OSError:
+            unavailable.add(theory)
+            continue
+        timed_commands = {
+            (invocation.command_offset, invocation.command)
+            for invocation in theory_invocations
+            if invocation.command_offset is not None and invocation.command
+        }
+        _, commands = infer_commands(source, keyword_kinds, timed_commands)
+        labels = _proof_labels(source, commands)
+        for invocation in theory_invocations:
+            invocation.proof = labels.get(invocation.command_offset, "")
+    return unavailable
+
+
+def _compile_filter(pattern, option):
+    try:
+        return re.compile(pattern, re.IGNORECASE) if pattern else None
+    except re.error as ex:
+        raise ValueError(f"Invalid {option} regular expression: {ex}") from ex
+
+
+def filter_fine_timing_invocations(invocations, args):
+    method = _compile_filter(args.fine_method, "--fine-method")
+    sample_name = _compile_filter(args.fine_sample, "--fine-sample")
+    grep = _compile_filter(args.grep, "--grep")
+    selected = []
+    for invocation in invocations:
+        if (args.fine_invocation_outcome != "all" and
+                invocation.success !=
+                (args.fine_invocation_outcome == "success")):
+            continue
+        if method and not method.search(invocation.method):
+            continue
+        grep_matches_invocation = (
+            not grep or grep.search(invocation.theory) or
+            grep.search(invocation.method))
+        samples = []
+        for sample in invocation.samples:
+            if (args.fine_sample_outcome != "all" and
+                    sample.success !=
+                    (args.fine_sample_outcome == "success")):
+                continue
+            if sample_name and not sample_name.search(sample.name):
+                continue
+            if (grep and not grep_matches_invocation and
+                    not grep.search(sample.name)):
+                continue
+            samples.append(sample)
+        sample_filtering = (
+            sample_name is not None or
+            args.fine_sample_outcome != "all")
+        if samples or (
+                not invocation.samples and not sample_filtering and
+                grep_matches_invocation):
+            invocation.samples = samples
+            selected.append(invocation)
+    return selected
+
+
+def _fine_group(invocation, group_by):
+    if group_by == "global":
+        return ""
+    if group_by == "theory":
+        return invocation.theory
+    location = invocation.theory
+    if invocation.line is not None:
+        location += f":{invocation.line}"
+    elif invocation.command_offset is not None:
+        location += f"+{invocation.command_offset}"
+    if group_by == "command":
+        return f"{location} {invocation.command}".rstrip()
+    return f"{location} {invocation.proof or '(unknown proof)'}"
+
+
+def _fmt_micros(value):
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.3f}s"
+    if value >= 1_000:
+        return f"{value / 1_000:.3f}ms"
+    return f"{value}us"
+
+
+def _display_fine_group(group, group_by, width=56):
+    display = group
+    if group_by in ("proof", "command"):
+        colon = group.find(":")
+        if colon >= 0:
+            dot = group.rfind(".", 0, colon)
+            if dot >= 0:
+                display = group[dot + 1:]
+    if len(display) > width:
+        display = display[:width - 3] + "..."
+    return f"{display:{width}s}"
+
+
+def _fine_summary(result, invocations):
+    schemas = {}
+    successful = 0
+    raised = 0
+    measurements = 0
+    for invocation in invocations:
+        schemas[str(invocation.version)] = (
+            schemas.get(str(invocation.version), 0) + 1)
+        successful += int(invocation.success)
+        raised += int(invocation.raised)
+        measurements += sum(
+            sample.aggregate.count for sample in invocation.samples)
+    return {
+        "reports": len(invocations),
+        "successful_invocations": successful,
+        "failed_invocations": len(invocations) - successful,
+        "raised_invocations": raised,
+        "measurements": measurements,
+        "schema_versions": schemas,
+        "malformed_reports": result.malformed,
+        "unsupported_reports": result.unsupported,
+        "duplicate_reports": result.duplicates,
+        "superseded_reports": result.superseded,
+        "failed_exports": len(result.decode_failures),
+    }
+
+
+def _location_json(invocation):
+    return {
+        "theory": invocation.theory,
+        "source_file": invocation.source_file or None,
+        "line": invocation.line,
+        "command": invocation.command or None,
+        "command_offset": invocation.command_offset,
+        "proof": invocation.proof or None,
+    }
+
+
+def fine_timing_json(session, result, invocations, args):
+    document = {
+        "format": "heap-db-inspect/fine-grained-timing",
+        "version": 1,
+        "session": session,
+        "view": args.fine_view,
+        "group_by": args.fine_group_by,
+        "summary": _fine_summary(result, invocations),
+        "failed_exports": result.decode_failures,
+    }
+    if args.fine_view == "calls":
+        rows = []
+        for invocation in invocations[:args.top]:
+            row = {
+                "location": _location_json(invocation),
+                "invocation": {
+                    "id": invocation.invocation,
+                    "schema_version": invocation.version,
+                    "method": invocation.method,
+                    "success": invocation.success,
+                    "raised": invocation.raised,
+                    "timing_us": (
+                        None if invocation.timing is None else {
+                            "elapsed": invocation.timing.elapsed_us,
+                            "cpu": invocation.timing.cpu_us,
+                            "gc": invocation.timing.gc_us,
+                        }),
+                },
+                "samples": [],
+            }
+            for sample in invocation.samples:
+                sample_json = {
+                    "name": sample.name,
+                    "success": sample.success,
+                }
+                sample_json.update(aggregate_to_json(sample.aggregate))
+                row["samples"].append(sample_json)
+            rows.append(row)
+        document["rows"] = rows
+    else:
+        aggregates = aggregate_invocations(
+            invocations,
+            lambda invocation: _fine_group(
+                invocation, args.fine_group_by))
+        rows = []
+        for (group, name, success), aggregate in sorted(
+                aggregates.items(),
+                key=lambda item: -item[1].timing.elapsed_us)[:args.top]:
+            row = {
+                "group": group or None,
+                "sample": name,
+                "success": success,
+            }
+            row.update(aggregate_to_json(aggregate))
+            rows.append(row)
+        document["rows"] = rows
+    return document
+
+
+def show_fine_timing_text(result, invocations, args, unavailable):
+    summary = _fine_summary(result, invocations)
+    section("Fine-Grained Timing")
+    print(
+        f"  Reports:       {BOLD}{summary['reports']}{RESET} "
+        f"({summary['successful_invocations']} successful, "
+        f"{summary['failed_invocations']} failed)")
+    print(f"  Measurements:  {BOLD}{summary['measurements']}{RESET}")
+    versions = ", ".join(
+        f"v{version}: {count}"
+        for version, count in sorted(summary["schema_versions"].items()))
+    print(f"  Schemas:       {versions or '—'}")
+    if result.decode_failures:
+        print(
+            f"  {YELLOW}Skipped {len(result.decode_failures)} undecodable "
+            f"PIDE markup export(s).{RESET}"
+        )
+    if (result.malformed or result.unsupported or result.duplicates or
+            result.superseded):
+        print(
+            f"  Ignored:       {result.malformed} malformed, "
+            f"{result.unsupported} unsupported, "
+            f"{result.duplicates} duplicate, "
+            f"{result.superseded} superseded")
+    if unavailable:
+        print(
+            f"  {YELLOW}Source attribution unavailable for "
+            f"{len(unavailable)} theory/theories; offsets or unknown proof "
+            f"labels are shown.{RESET}")
+    if not invocations:
+        print(f"\n  {DIM}(no matching timing reports){RESET}")
+        return
+
+    if args.fine_view == "calls":
+        print(f"\n  {BOLD}Calls (first {min(args.top, len(invocations))}):{RESET}")
+        for invocation in invocations[:args.top]:
+            location = _fine_group(invocation, "command")
+            print(
+                f"\n  {CYAN}{location}{RESET}  "
+                f"invocation={invocation.invocation}")
+            print(
+                f"    method={invocation.method}  "
+                f"outcome={'raised' if invocation.raised else 'success' if invocation.success else 'failure'}")
+            if invocation.timing is not None:
+                print(
+                    f"    invocation timing="
+                    f"{_fmt_micros(invocation.timing.elapsed_us)}")
+            print(
+                f"\n    {'Count':>7} {'Total':>10} {'CPU':>10} {'GC':>10} "
+                f"{'Outcome':>8}  Sample")
+            for sample in sorted(
+                    invocation.samples,
+                    key=lambda value: -value.aggregate.timing.elapsed_us):
+                aggregate = sample.aggregate
+                print(
+                    f"    {aggregate.count:7d} "
+                    f"{_fmt_micros(aggregate.timing.elapsed_us):>10} "
+                    f"{_fmt_micros(aggregate.timing.cpu_us):>10} "
+                    f"{_fmt_micros(aggregate.timing.gc_us):>10} "
+                    f"{'success' if sample.success else 'failure':>8}  "
+                    f"{sample.name}")
+        return
+
+    aggregates = aggregate_invocations(
+        invocations,
+        lambda invocation: _fine_group(invocation, args.fine_group_by))
+    rows = sorted(
+        aggregates.items(), key=lambda item: -item[1].timing.elapsed_us)
+    print(
+        f"\n  {BOLD}Aggregates (top {min(args.top, len(rows))} by total "
+        f"elapsed):{RESET}\n")
+    group_heading = (
+        f"{'Group':56s} " if args.fine_group_by != "global" else "")
+    print(
+        f"  {group_heading}{'Total':>10} {'Count':>8} {'Average':>10} "
+        f"{'p50≤':>10} {'p90≤':>10} {'p99≤':>10} "
+        f"{'Outcome':>8}  Sample")
+    for (group, name, success), aggregate in rows[:args.top]:
+        group_text = (
+            _display_fine_group(group, args.fine_group_by) + " "
+            if args.fine_group_by != "global" else "")
+        average = aggregate.timing.elapsed_us // aggregate.count
+        print(
+            f"  {group_text}"
+            f"{_fmt_micros(aggregate.timing.elapsed_us):>10} "
+            f"{aggregate.count:8d} "
+            f"{_fmt_micros(average):>10} "
+            f"{_fmt_micros(percentile_upper_bound(aggregate, 0.50)):>10} "
+            f"{_fmt_micros(percentile_upper_bound(aggregate, 0.90)):>10} "
+            f"{_fmt_micros(percentile_upper_bound(aggregate, 0.99)):>10} "
+            f"{'success' if success else 'failure':>8}  {name}")
+
 
 def show_ml_stats(conn, session):
     blob = conn.execute(
@@ -415,9 +1273,6 @@ def show_ml_stats(conn, session):
         return
 
     text = decompress_blob(blob[0])
-    if text is None:
-        print(f"\n  {YELLOW}Install 'zstandard' to decode ML statistics{RESET}")
-        return
     records = parse_yxml_records(text)
     if not records:
         return
@@ -496,6 +1351,9 @@ def main():
     g.add_argument("-d", "--documents", action="store_true", help="Documents")
     g.add_argument("-c", "--checksums", action="store_true", help="Sources shasum")
     g.add_argument("-T", "--timings", action="store_true", help="Command timings")
+    g.add_argument(
+        "-F", "--fine-timings", action="store_true",
+        help="Fine-grained PIDE timing reports")
     g.add_argument("-M", "--ml-stats", action="store_true", help="ML runtime statistics")
     g.add_argument("-A", "--all", action="store_true", help="Everything")
 
@@ -506,11 +1364,48 @@ def main():
     f.add_argument("--check", action="store_true", help="Check source digests against filesystem")
     f.add_argument("--mismatches", action="store_true", help="Only show sources with mismatching digests (implies --check -s)")
     f.add_argument("--with-system-sources", action="store_true", help="Include Pure/HOL/HOL-Library sources (hidden by default)")
+    f.add_argument(
+        "--timing-range", metavar="FILE:START-END",
+        help="Sum recorded timings for commands starting in a source line range")
+    f.add_argument(
+        "--annotate-source", metavar="FILE[:START-END]",
+        help="Show source commands with timings, inferred depths, and inclusive scope totals")
+    f.add_argument(
+        "--isabelle", default=os.environ.get("ISABELLE_TOOL", "isabelle"),
+        help="Isabelle tool used for environment and keyword source lookup")
+
+    fine = parser.add_argument_group("fine-grained timing")
+    fine.add_argument(
+        "--fine-view", choices=("aggregate", "calls"), default="aggregate",
+        help="Aggregate samples or show individual calls (default: aggregate)")
+    fine.add_argument(
+        "--fine-group-by",
+        choices=("global", "theory", "proof", "command"), default="global",
+        help="Aggregate scope (default: global)")
+    fine.add_argument(
+        "--fine-method", metavar="REGEX",
+        help="Restrict invocation labels")
+    fine.add_argument(
+        "--fine-sample", metavar="REGEX",
+        help="Restrict sample labels")
+    fine.add_argument(
+        "--fine-invocation-outcome",
+        choices=("all", "success", "failure"), default="all",
+        help="Restrict invocation outcomes (default: all)")
+    fine.add_argument(
+        "--fine-sample-outcome",
+        choices=("all", "success", "failure"), default="all",
+        help="Restrict sample outcomes (default: all)")
+    fine.add_argument(
+        "--format", choices=("text", "json"), default="text",
+        help="Fine-grained timing output format (default: text)")
 
     args = parser.parse_args()
 
     if not os.path.isfile(args.db):
         sys.exit(f"{RED}Error: {args.db} not found{RESET}")
+    if args.top < 1:
+        sys.exit(f"{RED}Error: --top must be at least 1{RESET}")
 
     session = args.session or os.path.splitext(os.path.basename(args.db))[0]
     conn = sqlite3.connect(args.db)
@@ -518,14 +1413,27 @@ def main():
     any_section = (args.build or args.ancestry or args.sources or args.source_summary
                    or args.exports or args.export_summary or args.theories
                    or args.documents or args.checksums or args.timings
-                   or args.ml_stats or args.all)
+                   or args.fine_timings or args.ml_stats or args.all
+                   or args.timing_range
+                   or args.annotate_source)
     if not any_section:
         args.build = args.ancestry = args.source_summary = True
 
     if args.all:
         args.build = args.ancestry = args.sources = True
         args.theories = args.documents = args.checksums = True
-        args.timings = args.ml_stats = True
+        args.timings = args.fine_timings = args.ml_stats = True
+
+    other_sections = (
+        args.build or args.ancestry or args.sources or args.source_summary or
+        args.exports or args.export_summary or args.theories or
+        args.documents or args.checksums or args.timings or args.ml_stats or
+        args.timing_range or args.annotate_source)
+    if args.format == "json" and (not args.fine_timings or other_sections):
+        conn.close()
+        sys.exit(
+            f"{RED}Error: --format json requires --fine-timings without "
+            f"other sections{RESET}")
 
     # Header
     heap_dir = os.path.dirname(os.path.dirname(args.db))
@@ -533,10 +1441,11 @@ def main():
     heap_size = fmt_size(os.path.getsize(heap_file)) if os.path.isfile(heap_file) else f"{RED}missing{RESET}"
     db_size = fmt_size(os.path.getsize(args.db))
 
-    print(f"\n{BOLD}Isabelle Heap: {CYAN}{session}{RESET}")
-    print(f"{'═' * 60}")
-    print(f"  DB:   {DIM}{args.db}{RESET}  ({db_size})")
-    print(f"  Heap: {DIM}{heap_file}{RESET}  ({heap_size})")
+    if args.format == "text":
+        print(f"\n{BOLD}Isabelle Heap: {CYAN}{session}{RESET}")
+        print(f"{'═' * 60}")
+        print(f"  DB:   {DIM}{args.db}{RESET}  ({db_size})")
+        print(f"  Heap: {DIM}{heap_file}{RESET}  ({heap_size})")
 
     if args.mismatches:
         args.check = True
@@ -546,10 +1455,13 @@ def main():
 
     # Create source checker if needed
     checker = None
-    if args.check or args.timings:
-        checker = SourceChecker(conn, session)
+    command_timing_requested = (
+        args.timings or args.timing_range or args.annotate_source)
+    timing_requested = command_timing_requested or args.fine_timings
+    if args.check or timing_requested:
+        checker = SourceChecker(conn, session, isabelle_bin=args.isabelle)
         # Show resolved environment variables
-        if _isabelle_env_cache:
+        if args.format == "text" and _isabelle_env_cache:
             print(f"\n  {BOLD}Environment:{RESET}")
             for (var, _bin), val in sorted(_isabelle_env_cache.items()):
                 if val:
@@ -558,10 +1470,55 @@ def main():
                     print(f"    {var} = {RED}(unset){RESET}")
 
     ws = args.with_system_sources
+    try:
+        timing_records = (
+            read_command_timings(conn, session)
+            if command_timing_requested else None)
+    except BlobDecodeError as error:
+        conn.close()
+        sys.exit(f"{RED}Error: {blob_decode_error('command timings', error)}"
+                 f"{RESET}")
+
+    fine_result = None
+    fine_invocations = None
+    fine_unavailable = set()
+    if args.fine_timings:
+        try:
+            fine_result = read_fine_timing_reports(
+                conn, session, theory=args.theory)
+        except BlobDecodeError as error:
+            conn.close()
+            sys.exit(
+                f"{RED}Error: "
+                f"{blob_decode_error('PIDE markup exports', error)}"
+                f"{RESET}")
+        fine_unavailable = annotate_fine_timing_locations(
+            fine_result.invocations, checker, session, args.isabelle,
+            need_proofs=args.fine_group_by == "proof")
+        try:
+            fine_invocations = filter_fine_timing_invocations(
+                fine_result.invocations, args)
+        except ValueError as ex:
+            conn.close()
+            sys.exit(f"{RED}Error: {ex}{RESET}")
+        fine_invocations.sort(
+            key=lambda invocation: (
+                invocation.theory,
+                invocation.command_offset
+                if invocation.command_offset is not None else -1,
+                invocation.invocation))
+
+    if args.format == "json":
+        print(json.dumps(
+            fine_timing_json(
+                session, fine_result, fine_invocations, args),
+            indent=2, sort_keys=True))
+        conn.close()
+        return
 
     if args.build:      show_build(conn, session)
     if args.ancestry:   show_ancestry(conn, session)
-    if checker:
+    if checker and (args.check or args.mismatches or args.all):
         # Pre-check all sources so mismatches are known
         for name, digest in checker.rows:
             checker.check(name, digest)
@@ -573,8 +1530,32 @@ def main():
                 max_name = max(len(n) for n, _ in mismatched)
                 for name, digest in mismatched:
                     print(f"  {RED}✗{RESET} {RED}{name:{max_name}s}{RESET}  {DIM}{digest}{RESET}")
-    if args.timings:    show_timings(conn, session, args.top, theory=args.theory, checker=checker, with_system=ws)
-    if args.ml_stats:   show_ml_stats(conn, session)
+    try:
+        if args.timing_range:
+            show_timing_range(timing_records, checker, args.timing_range)
+        if args.annotate_source:
+            show_annotated_source(
+                session, timing_records, checker, args.annotate_source,
+                args.isabelle)
+    except (OSError, ValueError) as ex:
+        conn.close()
+        sys.exit(f"\n{RED}Error: {ex}{RESET}")
+
+    if args.timings:
+        show_timings(
+            conn, session, args.top, theory=args.theory, checker=checker,
+            with_system=ws, records=timing_records, isabelle=args.isabelle)
+    if args.fine_timings:
+        show_fine_timing_text(
+            fine_result, fine_invocations, args, fine_unavailable)
+    if args.ml_stats:
+        try:
+            show_ml_stats(conn, session)
+        except BlobDecodeError as error:
+            conn.close()
+            sys.exit(
+                f"{RED}Error: "
+                f"{blob_decode_error('ML statistics', error)}{RESET}")
     if args.sources:    show_sources_full(conn, session, grep=args.grep, checker=checker,
                                           with_system=ws)
     elif args.source_summary: show_sources_summary(conn, session, with_system=ws)

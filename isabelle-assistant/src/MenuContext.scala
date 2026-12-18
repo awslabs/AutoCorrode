@@ -140,7 +140,10 @@ object MenuContext {
   /** Analyze cursor context using only local buffer text (no blocking MCP calls).
     * Safe for use on the EDT (e.g., in menu construction). May be slightly over-inclusive.
     */
-  def analyzeLocal(view: View, buffer: JEditBuffer, offset: Int, selection: Option[String]): Context = {
+  def analyzeLocal(
+    @scala.annotation.unused view: View,   // kept for symmetry with `analyze`
+    buffer: JEditBuffer, offset: Int, selection: Option[String]
+  ): Context = {
     val hasSelection = selection.exists(_.trim.nonEmpty)
     
     // Check if line at offset has non-whitespace text
@@ -181,7 +184,10 @@ object MenuContext {
   }
 
   /** Analyze cursor context using MCP introspection (may block, use off EDT). */
-  def analyze(view: View, buffer: JEditBuffer, offset: Int, selection: Option[String]): Context = {
+  def analyze(
+    @scala.annotation.unused view: View,   // part of the call shape; context comes from buffer+offset
+    buffer: JEditBuffer, offset: Int, selection: Option[String]
+  ): Context = {
     val inProof = GoalExtractor.isInProofContext(buffer, offset)
     val hasGoal = inProof && GoalExtractor.getGoalState(buffer, offset).isDefined
     val onError = ExplainErrorAction.hasErrorAtOffset(buffer, offset)

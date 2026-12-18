@@ -27,6 +27,11 @@
 
 package isabelle
 
+/* Isabelle2026 compiles with -Yexplicit-nulls, under which Java interop yields
+   `T | Null`; restore the pre-2026 typing, as Isabelle itself does in
+   Pure/General/{http,mail,graphics_file}.scala. */
+import scala.language.unsafeNulls
+
 object Extended_Query_Operation {
   enum Status { case inactive, failed, waiting, running, finished }
 

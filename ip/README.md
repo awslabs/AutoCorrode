@@ -50,6 +50,44 @@ You can override this with the `--components` flag. For example,
 To skip AFP installation entirely, pass `--components` with no arguments.
 Note: `--components` is only available on the `setup` subcommand, not `run`.
 
+## Custom remote heap location
+
+Use `--remote-heaps` to select a non-default `ISABELLE_HEAPS` base directory
+on the remote. I/P appends the platform-specific
+`polyml-5.9.2_<platform>` directory:
+
+```bash
+./configure-remote.py setup ubuntu@host \
+  --remote-heaps /mnt/isabelle-heaps
+isabelle-remote ubuntu@host --remote-heaps /mnt/isabelle-heaps
+```
+
+Pass the same path to `setup` and `run`. Without the option, I/P uses the
+remote Isabelle installation's `ISABELLE_HEAPS` setting.
+For a remote build, `setup` builds in that configured store first and then
+copies the platform heap directory to the requested location.
+
+## Local and remote ML platforms
+
+`--ml-platform` names the local Poly/ML and heap directories.
+`--remote-ml-platform` independently selects their remote platform name:
+
+```bash
+./configure-remote.py setup ubuntu@host \
+  --64 \
+  --ml-platform aarch64-ubuntu \
+  --remote-ml-platform arm64-linux
+isabelle-remote ubuntu@host \
+  --64 \
+  --ml-platform aarch64-ubuntu \
+  --remote-ml-platform arm64-linux
+```
+
+Without `--remote-ml-platform`, I/P queries the remote Isabelle installation.
+The selected remote platform must already exist unless `setup` is used with
+`--copy-from-local`, which creates and populates its Poly/ML directory.
+When building on the remote, use `--64` or `--32` to select matching bitness.
+
 ## Usage Modes
 
 The `$ISABELLE_REMOTE` flags set Isabelle's `process_policy` option, which wraps
@@ -90,6 +128,8 @@ I/R appears to be running locally. No user configuration is needed.
 - `setup_ubuntu.sh` — Installs Isabelle on a remote Ubuntu/Debian host (aarch64 or x86_64).
 - `setup_al2.sh` — Installs Isabelle on a remote Amazon Linux 2
    host, building Poly/ML from source (to avoid glibc versioning issue).
+- `setup_al2023.sh` — Installs Isabelle on a remote Amazon Linux 2023
+  host using the packaged Poly/ML binary after a compatibility check.
 
 ## Poly/ML Tuning
 
@@ -124,22 +164,30 @@ heap storage.
 As a remedy, you can consider putting the following in your local `etc/settings`:
 
 ```
-if [ -n "$ISABELLE_HEAP_BASE" ]; then
-  ISABELLE_HEAPS="$ISABELLE_HEAP_BASE/heaps"
-fi
+if [ -n "$ISABELLE_HEAPS_OVERRIDE" ]; then
+  ISABELLE_HEAPS="$ISABELLE_HEAPS_OVERRIDE"
+else
+  if [ -n "$ISABELLE_HEAP_BASE" ]; then
+    ISABELLE_HEAPS="$ISABELLE_HEAP_BASE/heaps"
+  fi
 
-if [ -n "$ISABELLE_HEAP_SUFFIX" ]; then
-  ISABELLE_HEAPS="$ISABELLE_HEAPS-$ISABELLE_HEAP_SUFFIX"
+  if [ -n "$ISABELLE_HEAP_SUFFIX" ]; then
+    ISABELLE_HEAPS="$ISABELLE_HEAPS-$ISABELLE_HEAP_SUFFIX"
+  fi
 fi
 ```
 
-With this, if you set the environment variable `ISABELLE_HEAP_SUFFIX` prior to starting Isabelle,
-then the provided suffix will be added to the default heap directory. For example, with
-`ISABELLE_HEAP_SUFFIX=A`, heaps will be looked up and stored in `$ISABELLE_HOME_USER/heaps-A`
-instead of the default `$ISABELLE_HOME_USER/heaps`.
+`ISABELLE_HEAPS_OVERRIDE` selects an exact heap directory and takes precedence over both
+`ISABELLE_HEAP_BASE` and `ISABELLE_HEAP_SUFFIX`.
+
+Without an override, setting `ISABELLE_HEAP_SUFFIX` prior to starting Isabelle adds the provided
+suffix to the selected heap directory. For example, with `ISABELLE_HEAP_SUFFIX=A`, heaps will be
+looked up and stored in `$ISABELLE_HOME_USER/heaps-A` instead of the default
+`$ISABELLE_HOME_USER/heaps`.
 
 If you even want to change the base directory to something other than `$ISABELLE_HOME_USER`, the
-above would allow you to do so by setting `$ISABELLE_HEAP_BASE`.
+above allows you to do so by setting `$ISABELLE_HEAP_BASE`, unless
+`ISABELLE_HEAPS_OVERRIDE` is set.
 
 This allows you to maintain multiple heap stores and manually switch between them.
 In particular, when working with multiple worktrees, you could use different heap stores per
@@ -178,25 +226,66 @@ between worktrees. However, it remains a bit cumbersome to know which heap to us
 
 To help this, two scripts are provided:
 
-* [`heap-db-inspect`](heap-db-inspect): This takes the path of of `.db` heap database file, and prints the paths of
-  files in the respective image. You can use this to check whether the path contractions have worked
-  as intended.
+* [`heap-db-inspect`](heap-db-inspect): This takes the path of a `.db` heap database file and
+  inspects its sources, exports, command timings, runtime statistics, and adjacent session heap.
+  You can use this to check whether path contractions have worked as intended and to locate
+  expensive source regions.
 
 * [`heap-mgr`](heap-mgr): This helps to manage multiple heap directories, and in particular finding
   the heap directory that matches a given `isabelle build ...` or `isabelle jedit ...` command most
   closely.
 
-### TL;DR
-
-* Add the following to your local `etc/settings` (e.g. `~/.isabelle/Isabelle2025-2/etc/settings`):
+#### Timing inspection
 
 ```
-if [ -n "$ISABELLE_HEAP_BASE" ]; then
-  ISABELLE_HEAPS="$ISABELLE_HEAP_BASE/heaps"
-fi
+./heap-db-inspect /path/to/log/SESSION.db --timings
+./heap-db-inspect /path/to/log/SESSION.db --timing-range Example.thy:100-200
+./heap-db-inspect /path/to/log/SESSION.db --annotate-source Example.thy:100-200
+```
 
-if [ -n "$ISABELLE_HEAP_SUFFIX" ]; then
-  ISABELLE_HEAPS="$ISABELLE_HEAPS-$ISABELLE_HEAP_SUFFIX"
+Only timings recorded by Isabelle are included.
+
+Fine-grained timing reports emitted through PIDE can be inspected separately:
+
+```
+./heap-db-inspect /path/to/log/SESSION.db --fine-timings
+./heap-db-inspect /path/to/log/SESSION.db --fine-timings \
+  --fine-view calls --fine-method 'my_method'
+./heap-db-inspect /path/to/log/SESSION.db --fine-timings \
+  --fine-group-by theory --fine-sample 'normalization|rewrite'
+./heap-db-inspect /path/to/log/SESSION.db --fine-timings \
+  --format json
+```
+
+The default view merges samples globally by name and outcome. Aggregates can
+instead be grouped by theory, proof, or command. Invocation and sample outcomes
+have separate filters because a successful invocation may contain failed inner
+attempts.
+
+Text output shows histogram-derived percentiles with a `≤` suffix: they are
+bucket upper bounds rather than exact observations. JSON keeps times as integer
+microseconds and includes the histogram so downstream tools can merge reports
+without losing percentile information.
+
+The inspector reads timing messages from `PIDE/markup` exports. Thus the
+database must come from a build that enabled fine-grained PIDE timing. A heap
+database built without that option is valid but reports zero timing messages.
+
+### TL;DR
+
+* Add the following to your local `etc/settings` (e.g. `~/.isabelle/Isabelle2026/etc/settings`):
+
+```
+if [ -n "$ISABELLE_HEAPS_OVERRIDE" ]; then
+  ISABELLE_HEAPS="$ISABELLE_HEAPS_OVERRIDE"
+else
+  if [ -n "$ISABELLE_HEAP_BASE" ]; then
+    ISABELLE_HEAPS="$ISABELLE_HEAP_BASE/heaps"
+  fi
+
+  if [ -n "$ISABELLE_HEAP_SUFFIX" ]; then
+    ISABELLE_HEAPS="$ISABELLE_HEAPS-$ISABELLE_HEAP_SUFFIX"
+  fi
 fi
 
 if [ -n "$ISABELLE_PROJECT_BASE" ]; then

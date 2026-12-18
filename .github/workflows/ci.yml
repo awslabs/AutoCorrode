@@ -25,7 +25,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2025-2
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -45,9 +45,12 @@ jobs:
   tutorial-build:
     runs-on: ubuntu-latest
     container:
-      # _X11_Latex variant ships TeX Live, which is needed because the
-      # tutorial session builds a Beamer PDF.
-      image: makarius/isabelle:Isabelle2025-2_X11_Latex
+      # The tutorial session builds a Beamer PDF, so this job needs TeX Live.
+      # It installs it below rather than using the Isabelle2026_X11_Latex
+      # image: mirror.gcr.io fails to serve that rarely pulled image to
+      # GitHub runners ("Quota exceeded ... Read requests to external
+      # upstream hosts").
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -57,12 +60,15 @@ jobs:
       - name: Setup Isabelle
         uses: ./.github/actions/setup-isabelle-action
 
-      - name: Install make and lualatex
+      - name: Install make and TeX Live
         run: |
           apt-get update -qq
-          # texlive-luatex provides lualatex, used by Isabelle's document
-          # builder for Beamer documents.
-          apt-get install -y -qq --no-install-recommends make texlive-luatex > /dev/null
+          # The texlive-* packages other than texlive-luatex are the ones the
+          # Isabelle2026_X11_Latex image adds to Isabelle2026. texlive-luatex
+          # provides lualatex, used by Isabelle's document builder for Beamer
+          # documents.
+          apt-get install -y -qq make texlive-bibtex-extra texlive-fonts-extra \
+            texlive-font-utils texlive-latex-extra texlive-science texlive-luatex > /dev/null
 
       # `make build` builds the AutoCorrode parent heap (which the tutorial
       # session inherits); `make tutorial` then builds the slide-deck PDF.
@@ -81,7 +87,7 @@ jobs:
   iq-build:
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2025-2
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -94,9 +100,6 @@ jobs:
       - name: Setup dependencies for I/Q build
         run: |
           apt install -y make
-          echo "ISABELLE_HOME=/home/isabelle/Isabelle" >> $GITHUB_ENV
-          echo "JAVA_HOME=/home/isabelle/Isabelle/contrib/jdk-21.0.9/x86_64-linux/" >> $GITHUB_ENV
-          echo "PATH=/home/isabelle/Isabelle/contrib/jdk-21.0.9/x86_64-linux/bin:$PATH" >> $GITHUB_ENV
 
       - name: Build I/Q plugin
         run: |
@@ -119,7 +122,7 @@ jobs:
   ip-build:
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2025-2
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -132,9 +135,6 @@ jobs:
       - name: Setup dependencies for I/P build
         run: |
           apt install -y make
-          echo "ISABELLE_HOME=/home/isabelle/Isabelle" >> $GITHUB_ENV
-          echo "JAVA_HOME=/home/isabelle/Isabelle/contrib/jdk-21.0.9/x86_64-linux/" >> $GITHUB_ENV
-          echo "PATH=/home/isabelle/Isabelle/contrib/jdk-21.0.9/x86_64-linux/bin:$PATH" >> $GITHUB_ENV
 
       - name: Build I/P plugin
         run: |
@@ -153,7 +153,7 @@ jobs:
     if: false
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2025-2
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -182,15 +182,17 @@ jobs:
       uses: actions/cache@v4
       with:
         path: |
-          /tmp/Isabelle2025-2_linux.tar.gz
-          /tmp/Isabelle2025-2_linux_arm.tar.gz
-        key: isabelle-tarball-2025-2
+          /tmp/Isabelle2026_linux.tar.gz
+          /tmp/Isabelle2026_linux_arm.tar.gz
+        key: isabelle-tarball-2026
 
     - name: Configure I/P remote (localhost, fresh install + push heaps)
       run: |
         ip/configure-remote.py setup root@localhost \
           --local-isabelle $ISABELLE_HOME \
           --remote-isabelle /root/Isabelle-remote \
+          --remote-heaps /root/Isabelle-remote-heaps \
+          --remote-ml-platform x86_64_32-linux \
           --ml-platform localhost-test
 
     - name: Generate ISABELLE_REMOTE flags
@@ -198,6 +200,8 @@ jobs:
         FLAGS=$(ip/configure-remote.py run root@localhost \
           --local-isabelle $ISABELLE_HOME \
           --remote-isabelle /root/Isabelle-remote \
+          --remote-heaps /root/Isabelle-remote-heaps \
+          --remote-ml-platform x86_64_32-linux \
           --ml-platform localhost-test)
         echo "ISABELLE_REMOTE=$FLAGS" >> $GITHUB_ENV
 
@@ -214,7 +218,7 @@ jobs:
   isabelle-assistant:
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2025-2
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:

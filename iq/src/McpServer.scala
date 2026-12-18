@@ -22,6 +22,11 @@
 // layer with `package isabelle.ic2`. JSON et al. are then in scope unqualified.
 package isabelle
 
+/* Isabelle2026 compiles with -Yexplicit-nulls, under which Java interop yields
+   `T | Null`; restore the pre-2026 typing, as Isabelle itself does in
+   Pure/General/{http,mail,graphics_file}.scala. */
+import scala.language.unsafeNulls
+
 import java.io.{BufferedReader, InputStreamReader, PrintWriter, BufferedWriter, OutputStreamWriter}
 import java.net.{InetAddress, ServerSocket, Socket}
 import java.util.concurrent.{ExecutorService, Executors}
@@ -351,7 +356,7 @@ final class McpServer(
       )
 
       val thread = new Thread(
-        () =>
+        ((() =>
           serverSocket.foreach { socket =>
             while (isRunning) {
               try {
@@ -368,7 +373,7 @@ final class McpServer(
                   logger.info(s"Error accepting client connection: ${ex.getMessage}")
               }
             }
-          },
+          }): Runnable),
         s"${config.threadPrefix}-mcp-accept-loop"
       )
       thread.setDaemon(true)
@@ -667,7 +672,7 @@ final class McpServer(
 
   private def handleToolCall(
       request: McpProtocol.JsonRpcRequest,
-      send: String => Unit = _ => ()
+      send: String => Unit
   ): Either[(Int, String), Map[String, Any]] = {
     try {
       val toolCall = McpProtocol.decodeToolCall(request) match {

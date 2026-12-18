@@ -28,6 +28,11 @@ Wire protocol: see ic2/README.md ("Wire protocol").
 
 package isabelle.ic2
 
+/* Isabelle2026 compiles with -Yexplicit-nulls, under which Java interop yields
+   `T | Null`; restore the pre-2026 typing, as Isabelle itself does in
+   Pure/General/{http,mail,graphics_file}.scala. */
+import scala.language.unsafeNulls
+
 import isabelle._
 
 import java.io.IOException
@@ -158,7 +163,7 @@ Usage: isabelle ic2 server start [OPTIONS]
       // queries it ON DEMAND via a print_state Extended_Query_Operation (the query
       // makes the command visible so the print function runs), so we do not pay to
       // emit a STATE message for every evaluated command.
-      val options = Options.init(specs = option_specs.reverse.map(Options.Spec.make))
+      val options = Options.init(update = option_specs.reverse.map(Options.Spec.make))
       run(options, name, start_options, trace_dead_events, progress)
     }
   }
@@ -631,7 +636,7 @@ Usage: isabelle ic2 server start [OPTIONS]
             val session_background =
               Sessions.background(options, logic, progress = cap_progress,
                 dirs = dirs, include_sessions = start_options.include_sessions).check_errors
-            val resources = Headless.Resources(options, session_background)
+            val resources = Headless.Resources(options, session_background, Logger.none)
 
             if (live) {
               build_status.set_phase(Phase.StartingSession)
@@ -800,17 +805,26 @@ Usage: isabelle ic2 server start [OPTIONS]
                   val files = JSON.strings(t, "files").getOrElse(Nil)
                   val detach = JSON.bool(t, "detach").getOrElse(false)
                   val line = JSON.int(t, "line")
-                  clog("check requested: " + files.length + " file(s)" +
-                    line.map(l => " up to line " + l).getOrElse("") +
-                    (if (detach) " [detached]" else "") + ": " + files.mkString(", "))
-                  ready_session match {
-                    case Some((session, resources)) =>
-                      if (detach) start_check_detached(io, session, resources, files, line)
-                      else start_check_blocking(io, session, resources, files, line)
-                    // Not ready: fail_check emits server_error AND a terminal
-                    // `finished`, so a streaming foreground check client exits
-                    // rather than hanging waiting for events that never come.
-                    case None => fail_check(io, not_ready_msg)
+                  parse_command_timeout_secs(t) match {
+                    case Left(msg) => fail_check(io, "check: " + msg)
+                    case Right(commandTimeoutSecs) =>
+                      clog("check requested: " + files.length + " file(s)" +
+                        line.map(l => " up to line " + l).getOrElse("") +
+                        " [command timeout " + commandTimeoutSecs + "s]" +
+                        (if (detach) " [detached]" else "") + ": " + files.mkString(", "))
+                      ready_session match {
+                        case Some((session, resources)) =>
+                          if (detach)
+                            start_check_detached(io, session, resources, files, line,
+                              commandTimeoutSecs)
+                          else
+                            start_check_blocking(io, session, resources, files, line,
+                              commandTimeoutSecs)
+                        // Not ready: fail_check emits server_error AND a terminal
+                        // `finished`, so a streaming foreground check client exits
+                        // rather than hanging waiting for events that never come.
+                        case None => fail_check(io, not_ready_msg)
+                      }
                   }
                 case Some("check_status") =>
                   state.note_activity()
@@ -884,14 +898,28 @@ Usage: isabelle ic2 server start [OPTIONS]
     private def server_error(msg: String): JSON.Object.T =
       JSON.Object("event" -> "server_error", "message" -> msg)
 
+    /** Parse the daemon-owned per-command watchdog policy. The CLI submits
+      * checks asynchronously, so this value must be validated and enforced in
+      * the daemon rather than in the submitting process. */
+    private def parse_command_timeout_secs(request: JSON.T): Either[String, Double] =
+      JSON.value(request, "command_timeout_secs") match {
+        case None => Right(Check.Default_Command_Timeout_Secs)
+        case Some(_) =>
+          JSON.double(request, "command_timeout_secs") match {
+            case Some(secs) if java.lang.Double.isFinite(secs) && secs >= 0 =>
+              Right(secs)
+            case _ =>
+              Left("'command_timeout_secs' must be a finite number >= 0 (0 = unlimited)")
+          }
+      }
+
     /** Reject an invalid `check` request: tell the client what was wrong AND
      *  emit `finished` so its read loop terminates (it only stops on
      *  `finished` or EOF). */
     private def fail_check(io: JSON_IO, msg: String): Unit = {
       clog("check rejected — invalid request: " + msg)
       io.write(server_error(msg))
-      io.write(JSON.Object("event" -> "finished",
-        "ok" -> false, "reason" -> "invalid request"))
+      write_finished(io, Check.Outcome.Failed("invalid request"))
     }
 
     /** Render a job Event to this connection's wire JSON
@@ -908,10 +936,26 @@ Usage: isabelle ic2 server start [OPTIONS]
           file.map(f => JSON.Object("file" -> f)).getOrElse(JSON.Object()) ++
           line.map(l => JSON.Object("line" -> l)).getOrElse(JSON.Object()) ++
           JSON.Object("message" -> message))
-      case Check.Event.Finished(ok, reason) =>
-        if (ok) io.write(JSON.Object("event" -> "finished", "ok" -> true))
-        else io.write(JSON.Object("event" -> "finished", "ok" -> false, "reason" -> reason))
+      // Dropped, not encoded: the terminal event is written by `write_finished`
+      // from the awaited outcome (which alone knows the retained timeout
+      // culprit). The subscription DOES deliver Finished on every completion —
+      // this branch is what discards it, so there is one encoder, not two.
+      case _: Check.Event.Finished => ()
     }
+
+    /** The terminal `finished` event, with the retained command-timeout culprit
+     *  attached when there is one. A polling client re-reads the job via
+     *  `check_status`, which reports the culprit; a STREAMING client never does,
+     *  so without this it would see `reason=command_timeout` and no indication of
+     *  which command tripped the watchdog. The ONLY encoder of the terminal
+     *  event — `fail_check` and both relay paths go through here. */
+    private def write_finished(
+      io: JSON_IO, out: Check.Outcome, timeout: Option[Check.Command_Timeout] = None
+    ): Unit =
+      io.write(
+        JSON.Object("event" -> "finished", "ok" -> out.ok) ++
+        (if (out.ok) JSON.Object() else JSON.Object("reason" -> out.reason)) ++
+        timeout.map(t => JSON.Object("timeout" -> t.json)).getOrElse(JSON.Object()))
 
     /** Submit either a full (`line=None`) or partial (`line=Some(N)`) check.
      *  Small dispatcher: full checks go through `Check.submit`, partial through
@@ -919,11 +963,11 @@ Usage: isabelle ic2 server start [OPTIONS]
      *  flavor the Job is, because both stream the same Event set. */
     private def submit_by_mode(
       session: Headless.Session, resources: Headless.Resources,
-      files: List[String], line: Option[Int]
+      files: List[String], line: Option[Int], commandTimeoutSecs: Double
     ): Either[String, Check.Job] =
       line match {
-        case Some(l) => Check.submitPartial(session, resources, files, l)
-        case None => Check.submit(session, resources, files)
+        case Some(l) => Check.submitPartial(session, resources, files, l, commandTimeoutSecs)
+        case None => Check.submit(session, resources, files, commandTimeoutSecs)
       }
 
     /* ---- check (foreground): submit the Job, stream its events to io, and
@@ -931,8 +975,9 @@ Usage: isabelle ic2 server start [OPTIONS]
 
     private def start_check_blocking(io: JSON_IO, session: Headless.Session,
       resources: Headless.Resources, files: List[String],
-      line: Option[Int] = None): Unit =
-      submit_by_mode(session, resources, files, line) match {
+      line: Option[Int] = None,
+      commandTimeoutSecs: Double = Check.Default_Command_Timeout_Secs): Unit =
+      submit_by_mode(session, resources, files, line, commandTimeoutSecs) match {
         case Left(msg) => fail_check(io, "check: " + msg)
         case Right(job) =>
           // Remember the job so a disconnect cancels exactly it. (Check.submit
@@ -943,10 +988,7 @@ Usage: isabelle ic2 server start [OPTIONS]
           // Stream the job's live progress/error events. Drop the streamed
           // Finished — we emit the terminal `finished` from the awaited outcome
           // (reliable even if a fast check finished before we subscribed).
-          val unsubscribe = job.subscribe {
-            case _: Check.Event.Finished => ()
-            case e => wireEvent(io)(e)
-          }
+          val unsubscribe = job.subscribe(wireEvent(io))
           // Wait on a RELAY thread, not the connection thread: the connection
           // thread must return to its read loop so a client disconnect is
           // detected (its `finally` then cancels this job).
@@ -957,7 +999,7 @@ Usage: isabelle ic2 server start [OPTIONS]
                 // Final progress snapshot (the awaited recorded status) so the
                 // client UI ends on a settled per-theory state, then finished.
                 wireEvent(io)(Check.Event.Progress(job.finalNodes))
-                wireEvent(io)(Check.Event.Finished(out.ok, out.reason))
+                write_finished(io, out, job.commandTimeoutInfo)
                 Check.logFinish(server_progress, "conn " + conn_id, job.elapsedMs, out.ok, out.reason)
               } finally { unsubscribe(); attached.set(None) }
           }, "ic2-check-relay-" + conn_id)
@@ -970,8 +1012,9 @@ Usage: isabelle ic2 server start [OPTIONS]
 
     private def start_check_detached(io: JSON_IO, session: Headless.Session,
       resources: Headless.Resources, files: List[String],
-      line: Option[Int] = None): Unit =
-      submit_by_mode(session, resources, files, line) match {
+      line: Option[Int] = None,
+      commandTimeoutSecs: Double = Check.Default_Command_Timeout_Secs): Unit =
+      submit_by_mode(session, resources, files, line, commandTimeoutSecs) match {
         case Left(msg) => fail_check(io, "check: " + msg)
         case Right(job) =>
           Check.logStart(server_progress, "conn " + conn_id + " detached", job.theories)
@@ -1003,10 +1046,7 @@ Usage: isabelle ic2 server start [OPTIONS]
           // `finished` from the awaited record, never depending on whether the
           // live Finished arrived before or after we subscribed. await() returns
           // immediately if the job is already done.
-          val unsubscribe = job.subscribe {
-            case _: Check.Event.Finished => ()
-            case e => wireEvent(io)(e)
-          }
+          val unsubscribe = job.subscribe(wireEvent(io))
           // Paint the current per-theory state immediately (after subscribing, so
           // no live tick is missed): a check wedged inside one long-running command
           // emits no nodes_status ticks, so without this the client would sit on a
@@ -1019,7 +1059,7 @@ Usage: isabelle ic2 server start [OPTIONS]
           try {
             val out = job.await()
             wireEvent(io)(Check.Event.Progress(job.finalNodes))
-            wireEvent(io)(Check.Event.Finished(out.ok, out.reason))
+            write_finished(io, out, job.commandTimeoutInfo)
           } finally unsubscribe()
       }
 

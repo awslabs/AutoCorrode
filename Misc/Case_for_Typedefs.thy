@@ -8,7 +8,7 @@ begin
 (*>*)
 
 definition find_index_offset :: \<open>'a list \<Rightarrow> nat \<Rightarrow> 'a \<Rightarrow> nat\<close> where
-  \<open>find_index_offset vs offset v \<equiv> (fst \<circ> the) (List.find (\<lambda> (_, r). r = v) (enumerate offset vs))\<close>
+  \<open>find_index_offset vs offset v \<equiv> (fst \<circ> the) (List.find (\<lambda> (_, r). r = v) (indexed_from offset vs))\<close>
 
 lemma find_index_offset_fst[simp]:
   shows \<open>find_index_offset (a # vs) n a = n\<close>
@@ -28,15 +28,15 @@ next
     by (simp add: find_index_offset_def)
 qed
 
-lemma in_set_enumerate_in_set:
-  assumes \<open>v \<in> set (enumerate n vs)\<close>
+lemma in_set_indexed_from_in_set:
+  assumes \<open>v \<in> set (indexed_from n vs)\<close>
   shows \<open>snd v \<in> set vs\<close>
   using assms
-  by (metis list.map(2) map_snd_enumerate not_Cons_self remdups.simps(2) remdups_map_remdups)
+  by (metis list.map(2) map_snd_indexed_from not_Cons_self remdups.simps(2) remdups_map_remdups)
 
 lemma find_index_offset_eqs:
   assumes \<open>distinct vs\<close>
-  shows \<open>list_all (\<lambda> (i, v). find_index_offset vs n v = i) (enumerate n vs)\<close>
+  shows \<open>list_all (\<lambda> (i, v). find_index_offset vs n v = i) (indexed_from n vs)\<close>
   using assms
 proof (induction vs arbitrary: n)
   case Nil
@@ -44,12 +44,12 @@ proof (induction vs arbitrary: n)
 next
   case (Cons a vs)
   moreover from calculation have 
-    \<open>list_all (\<lambda>(i, v). find_index_offset vs (Suc n) v = i) (enumerate (Suc n) vs)\<close>
+    \<open>list_all (\<lambda>(i, v). find_index_offset vs (Suc n) v = i) (indexed_from (Suc n) vs)\<close>
     by simp
   with \<open>distinct (a # vs)\<close> show ?case
     apply simp
     apply (erule list.pred_mono_strong)
-    by (force intro!: find_index_offset_not_fst dest!: in_set_enumerate_in_set
+    by (force intro!: find_index_offset_not_fst dest!: in_set_indexed_from_in_set
         split: prod.splits)
 qed
 
@@ -58,10 +58,10 @@ lemma find_index_offset_eqs_nth:
       and \<open>k < length vs\<close>
     shows \<open>find_index_offset vs n (vs ! k) = n + k\<close>
 proof -
-  note find_index_offset_eqs[OF assms(1), simplified list_all_length length_enumerate, where n=n,
+  note find_index_offset_eqs[OF assms(1), simplified list_all_length length_indexed_from, where n=n,
       THEN spec, THEN mp, OF assms(2)]
   with assms(2) show ?thesis
-    by (simp add: nth_enumerate_eq)
+    by (simp add: nth_indexed_from_eq)
 qed
 
 definition find_index :: \<open>'a list \<Rightarrow> 'a \<Rightarrow> nat\<close> where
@@ -69,7 +69,7 @@ definition find_index :: \<open>'a list \<Rightarrow> 'a \<Rightarrow> nat\<clos
 
 lemma find_index_eqs:
   assumes \<open>distinct vs\<close>
-  shows \<open>list_all (\<lambda> (i, v). find_index vs v = i) (enumerate 0 vs)\<close>
+  shows \<open>list_all (\<lambda> (i, v). find_index vs v = i) (indexed_from 0 vs)\<close>
   using find_index_offset_eqs[OF assms]
   by (simp add: find_index_def)
 
@@ -139,23 +139,35 @@ fun dest_variants_thm thm =
   in (lhs, ctrs, elemT) end
 
 (* Define a constant in fully-applied form: name args = rhs.
-   Returns the constant, its definitional theorem, and the updated context. *)
+
+   The primitive definition uses the lambda-abstracted RHS. Its fully-applied equation is
+   then obtained by kernel congruence and beta-eta conversion, and registered as the public
+   definition theorem and default code equation. This avoids passing an equation with one
+   free argument per constructor through the general specification machinery. *)
 fun define_applied lthy name_str args rhs =
   let
     val binding = Binding.name name_str
+    val def_binding = Binding.name (name_str ^ "_def")
     val fun_type = fold_rev (fn a => fn T => fastype_of a --> T) args (fastype_of rhs)
-    val lhs = list_comb (Free (name_str, fun_type), args)
-    val spec = Logic.mk_equals (lhs, rhs)
-    val ((_, (_, def_thm)), lthy') = Specification.definition
-      (SOME (binding, NONE, NoSyn)) [] []
-      ((Binding.name (name_str ^ "_def"), []), spec) lthy
-    val full_name = Local_Theory.full_name lthy' binding
+    val abs_rhs = fold_rev lambda args rhs
+    val ((lhs, (_, raw_def)), lthy') = Local_Theory.define_internal
+      ((binding, NoSyn), ((Binding.suffix_name "_raw" def_binding, []), abs_rhs)) lthy
+    val applied_def =
+      fold (fn arg => fn th =>
+          Drule.fun_cong_rule th (Thm.cterm_of lthy' arg))
+        args raw_def
+      |> (fn th => Thm.transitive th (Drule.beta_eta_conversion (Thm.rhs_of th)))
+      |> Drule.generalize
+           (Names.empty, Names.build (fold (Names.add_set o #1 o dest_Free) args))
+    val ((_, [def_thm]), lthy'') =
+      Local_Theory.note
+        ((def_binding, [Code.singleton_default_equation_attrib]), [applied_def]) lthy'
+    val lthy'' =
+      Spec_Rules.add def_binding Spec_Rules.equational [lhs] [def_thm] lthy''
+    val full_name = Local_Theory.full_name lthy'' binding
     val const = Const (full_name, fun_type)
-    (* Transport the definitional theorem to the target, so that its LHS mentions the
-       constant under the name it actually has there. Without this it still refers to the
-       pre-export Free, and callers outside this function cannot rewrite with it. *)
-    val def_thm = Morphism.thm (Local_Theory.target_morphism lthy') def_thm
-  in (const, def_thm, lthy') end
+    val def_thm = Morphism.thm (Local_Theory.target_morphism lthy'') def_thm
+  in (const, def_thm, lthy'') end
 
 (* Step 1: Define TYPE_index x = find_index variant_list x *)
 fun define_index lthy type_name elemT variant_list_term =
@@ -165,8 +177,8 @@ fun define_index lthy type_name elemT variant_list_term =
 
 (* Simp rules for reducing find_index_eqs into concrete index equalities *)
 fun indices_simp_rules variants_hol index_def =
-  @{thms enumerate_simps}
-  @ [variants_hol RS @{thm HOL.arg_cong[where f=\<open>enumerate 0\<close>]}]
+  @{thms indexed_from_simps}
+  @ [variants_hol RS @{thm HOL.arg_cong[where f=\<open>indexed_from 0\<close>]}]
   @ @{thms nth_Cons_numeral diff_numeral_Suc pred_numeral_simps
         One_nat_def[symmetric] diff_zero}
   @ @{thms Num.BitM.simps nth_Cons_0 nth_Cons_Suc list_all_Cons_iff prod.simps
@@ -178,8 +190,8 @@ fun indices_simp_rules variants_hol index_def =
 fun generate_indices lthy distinct_thm variants_hol index_def =
   Proof_Context.get_thm lthy "find_index_eqs"
   |> (fn th => th OF [distinct_thm])
-  |> Simplifier.simplify (clear_simpset lthy
-       addsimps (indices_simp_rules variants_hol index_def))
+  |> Simplifier.simplify (lthy |> Simplifier.clear_simpset
+       |> Simplifier.add_simps (indices_simp_rules variants_hol index_def))
   |> Conjunction.elim_conjunctions
 
 (* Step 2: Prove TYPE_indices_concrete and register as a fact *)
