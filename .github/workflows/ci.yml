@@ -25,7 +25,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2026
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -45,9 +45,12 @@ jobs:
   tutorial-build:
     runs-on: ubuntu-latest
     container:
-      # _X11_Latex variant ships TeX Live, which is needed because the
-      # tutorial session builds a Beamer PDF.
-      image: makarius/isabelle:Isabelle2026_X11_Latex
+      # The tutorial session builds a Beamer PDF, so this job needs TeX Live.
+      # It installs it below rather than using the Isabelle2026_X11_Latex
+      # image: mirror.gcr.io fails to serve that rarely pulled image to
+      # GitHub runners ("Quota exceeded ... Read requests to external
+      # upstream hosts").
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -57,12 +60,15 @@ jobs:
       - name: Setup Isabelle
         uses: ./.github/actions/setup-isabelle-action
 
-      - name: Install make and lualatex
+      - name: Install make and TeX Live
         run: |
           apt-get update -qq
-          # texlive-luatex provides lualatex, used by Isabelle's document
-          # builder for Beamer documents.
-          apt-get install -y -qq --no-install-recommends make texlive-luatex > /dev/null
+          # The texlive-* packages other than texlive-luatex are the ones the
+          # Isabelle2026_X11_Latex image adds to Isabelle2026. texlive-luatex
+          # provides lualatex, used by Isabelle's document builder for Beamer
+          # documents.
+          apt-get install -y -qq make texlive-bibtex-extra texlive-fonts-extra \
+            texlive-font-utils texlive-latex-extra texlive-science texlive-luatex > /dev/null
 
       # `make build` builds the AutoCorrode parent heap (which the tutorial
       # session inherits); `make tutorial` then builds the slide-deck PDF.
@@ -81,7 +87,7 @@ jobs:
   iq-build:
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2026
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -116,7 +122,7 @@ jobs:
   ip-build:
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2026
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -147,7 +153,7 @@ jobs:
     if: false
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2026
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
@@ -212,7 +218,7 @@ jobs:
   isabelle-assistant:
     runs-on: ubuntu-latest
     container:
-      image: makarius/isabelle:Isabelle2026
+      image: mirror.gcr.io/makarius/isabelle:Isabelle2026
       options: --user root
 
     steps:
