@@ -12,6 +12,11 @@
 // layer with `package isabelle.ic2`. JSON et al. are then in scope unqualified.
 package isabelle
 
+/* Isabelle2026 compiles with -Yexplicit-nulls, under which Java interop yields
+   `T | Null`; restore the pre-2026 typing, as Isabelle itself does in
+   Pure/General/{http,mail,graphics_file}.scala. */
+import scala.language.unsafeNulls
+
 object McpProtocol {
   final case class JsonRpcRequest(
     method: String,

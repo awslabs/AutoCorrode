@@ -6,7 +6,7 @@ endif
 
 COMPONENT_DIR := $(shell pwd)
 FINE_GRAINED_TIMING_DIR ?= $(COMPONENT_DIR)/../Fine_Grained_Timing
-ISABELLE_HOME ?= /Applications/Isabelle2025-2.app
+ISABELLE_HOME ?= /Applications/Isabelle2026.app
 ifneq ($(wildcard $(ISABELLE_HOME)/bin/isabelle),)
 ISABELLE_INSTALLATION_HOME := $(abspath $(ISABELLE_HOME))
 else ifneq ($(wildcard $(ISABELLE_HOME)/isabelle),)
@@ -18,7 +18,7 @@ endif
 ISABELLE ?= $(ISABELLE_INSTALLATION_HOME)/bin/isabelle
 JEDIT_DIR := $(shell ls -d $(ISABELLE_INSTALLATION_HOME)/contrib/jedit-* 2>/dev/null | head -1)
 JEDIT_JAR ?= $(JEDIT_DIR)/jedit5.7.0-patched/jedit.jar
-SCALA_HOME ?= $(ISABELLE_INSTALLATION_HOME)/contrib/scala-3.3.4
+SCALA_HOME ?= $(firstword $(wildcard $(ISABELLE_INSTALLATION_HOME)/contrib/scala-3.*))
 SCALAC ?= $(SCALA_HOME)/bin/scalac
 SCALA_FLAGS ?= -deprecation -feature -unchecked -Werror -Wunused:imports,privates,locals,params -Xlint:all -Wvalue-discard -Wnonunit-statement
 SCALA ?= $(SCALA_HOME)/bin/scala
@@ -31,7 +31,7 @@ BUILD_DIR ?= $(COMPONENT_DIR)/build
 CLASSES_DIR ?= $(BUILD_DIR)/classes
 TEST_CLASSES_DIR ?= $(BUILD_DIR)/test-classes
 JAR_FILE ?= $(BUILD_DIR)/fine_grained_timing.jar
-INSTALL_DIR ?= $(HOME)/.isabelle/Isabelle2025-2/jedit/jars
+INSTALL_DIR ?= $(HOME)/.isabelle/Isabelle2026/jedit/jars
 
 SCALA_SOURCES := $(wildcard src/*.scala)
 RESOURCE_FILES := $(wildcard resources/*)
